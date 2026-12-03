@@ -7,6 +7,10 @@
 
 #[path = "taskbar/tray_space.rs"]
 mod tray_space;
+#[path = "taskbar/codex_quota.rs"]
+mod codex_quota;
+#[path = "taskbar/codex_usage.rs"]
+mod codex_usage;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -70,6 +74,8 @@ const WM_FOREGROUND: u32 = WM_APP + 20;
 const WM_HISTORY_SAVED: u32 = WM_APP + 9;
 /// A background DPI write (switch a stage, or change its value) finished.
 const WM_DPI_DONE: u32 = WM_APP + 33;
+const WM_CODEX_QUOTA: u32 = WM_APP + 34;
+const WM_CODEX_USAGE: u32 = WM_APP + 35;
 // Not exported by the windows crate's WindowsAndMessaging module.
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_POLL: usize = 1;
@@ -103,6 +109,13 @@ const TIMER_RING_CHARGE: usize = 29;
 const TIMER_VIBRATION: usize = 30;
 /// The hover card's relative measurement time is about to change.
 const TIMER_CARD_AGE: usize = 32;
+const TIMER_CODEX_QUOTA: usize = 33;
+const CODEX_REFRESH_MS: u32 = 5 * 60 * 1000;
+const CODEX_KEY: &str = "\u{0}codex";
+const CODEX_PREFERENCE_KEY: &str = "BatteryHub.CodexQuota";
+const CODEX_HIT: usize = usize::MAX - 1;
+const CODEX_LOW_QUOTA: u8 = 20;
+const CODEX_WINDOWS: [&str; 2] = [n_("5-hour quota"), n_("Weekly quota")];
 /// Private memory the widget may keep resident; more is handed back to Windows at the next look.
 const KEEP_RESIDENT: usize = 1536 * 1024;
 /// Not more often: memory handed back and used again at once costs page faults and CPU spikes
@@ -387,6 +400,30 @@ const ID_TEXT_BOLD: usize = 236;
 const ID_PAUSE_IN_GAMES: usize = 250;
 const ID_CPU_REMOVE: usize = 251;
 
+const ID_CODEX_QUOTA: usize = 260;
+const ID_CODEX_REFRESH: usize = 261;
+const ID_CODEX_RENAME: usize = 262;
+const ID_CODEX_RESET_NAME: usize = 263;
+const ID_CODEX_CUSTOM_ICON: usize = 264;
+const ID_CODEX_RESET_ICON: usize = 265;
+const ID_CODEX_GLOW: usize = 266;
+const ID_CODEX_HOVER_CARD: usize = 267;
+const ID_CODEX_HOVER_TIP: usize = 268;
+const ID_CODEX_HOVER_OFF: usize = 269;
+const ID_CODEX_CARD_CLICK: usize = 270;
+const ID_CODEX_CLOSE_AWAY: usize = 271;
+const ID_CODEX_CLOSE_CLICK: usize = 272;
+const ID_CODEX_POSITION_MOVE: usize = 273;
+const ID_CODEX_POSITION_LEFT: usize = 274;
+const ID_CODEX_POSITION_RIGHT: usize = 275;
+const ID_CODEX_POSITION_RESET: usize = 276;
+const ID_CODEX_COLOR_TASKBAR: usize = 277;
+const ID_CODEX_COLOR_CUSTOM: usize = 278;
+const ID_CODEX_COLOR_BY_QUOTA: usize = 279;
+const ID_CODEX_COLOR_PRESET: usize = 281;
+const ID_CODEX_END: usize = ID_CODEX_COLOR_PRESET + settings::PRESETS.len();
+const _: () = assert!(ID_CPU_REMOVE < ID_CODEX_QUOTA && ID_CODEX_END <= settings::MENU_BASE);
+
 /// Widget positions (registry WidgetLeft): next to the clock, at the left end, right after the
 /// taskbar icons, right before them (centred icons), or where it was put with the mouse.
 const SIDE_RIGHT: u32 = 0;
@@ -539,6 +576,17 @@ struct App {
     order: Vec<String>,
     polling: bool,
     loaded: bool,
+    show_codex: bool,
+    codex_prefs: CodexPreferences,
+    codex_reading: bool,
+    codex_quota: Option<codex_quota::Quota>,
+    codex_error: Option<codex_quota::ReadError>,
+    codex_marks: [Option<String>; 2],
+    codex_usage_cache: codex_usage::Cache,
+    codex_usage_pending: bool,
+    codex_usage: Option<codex_usage::Heatmap>,
+    codex_day: Option<usize>,
+    codex_grid: Option<CodexGrid>,
     /// A refresh started from the menu: show the ↻ indicator until it finishes.
     manual: bool,
     /// "Refresh devices": forget every known device (no grace period) on the next result.
@@ -763,8 +811,9 @@ struct App {
     digit_values: HashMap<String, i32>,
     /// The sensors' widgets, one per taskbar that shows them: (taskbar, popup).
     sensor_strips: Vec<(HWND, HWND)>,
-    /// Their places (registry key -> layout), read once.
-    sensor_lays: RefCell<HashMap<String, Layout>>,
+    /// The Codex widgets use their own windows and saved placements.
+    codex_strips: Vec<(HWND, HWND)>,
+    aux_lays: RefCell<HashMap<String, Layout>>,
     /// Devices no shown widget has: left out of the strip's list altogether.
     pool_hidden: HashSet<String>,
     app_icon: Option<HICON>,
@@ -837,6 +886,43 @@ struct DevLook {
     color: settings::IconColor,
     icon: Option<String>,
     buds: settings::BudsStyle,
+}
+
+struct CodexPreferences {
+    color: settings::IconColor,
+    by_quota: bool,
+    icon: Option<String>,
+    glow: bool,
+    hover: settings::HoverMode,
+    click: bool,
+    dismiss: settings::CardDismiss,
+}
+
+impl Default for CodexPreferences {
+    fn default() -> Self {
+        Self {
+            color: settings::IconColor::Taskbar, by_quota: true, icon: None, glow: false, hover: settings::HoverMode::Card,
+            click: true, dismiss: settings::CardDismiss::OutsideClick,
+        }
+    }
+}
+
+impl CodexPreferences {
+    fn read() -> Self {
+        let color = settings::icon_color(SETTINGS_KEY, CODEX_PREFERENCE_KEY);
+        Self {
+            color,
+            // Unset: follow the quota, unless the icon already has a colour of its own.
+            by_quota: batteryhub::util::reg_get_dword(SETTINGS_KEY, "CodexColourByQuota")
+                .unwrap_or(u32::from(color == settings::IconColor::Taskbar))
+                != 0,
+            icon: settings::icon_file(SETTINGS_KEY, CODEX_PREFERENCE_KEY),
+            glow: settings::glow(SETTINGS_KEY, CODEX_PREFERENCE_KEY),
+            hover: hover_card_mode(settings::hover_mode(SETTINGS_KEY, CODEX_PREFERENCE_KEY)),
+            click: batteryhub::util::reg_get_dword(SETTINGS_KEY, "CodexCardOnClick").unwrap_or(1) != 0,
+            dismiss: settings::card_dismiss(SETTINGS_KEY, CODEX_PREFERENCE_KEY),
+        }
+    }
 }
 
 /// One taskbar's widget: what it shows, where its devices are, and how they move. Every taskbar's
@@ -1819,6 +1905,24 @@ fn overlay_rgba(base: &mut [u32], w: i32, src: &[u32], sw: i32, x: i32, y: i32) 
     }
 }
 
+fn codex_mark_origin(mark: &batteryhub::custom_icon::Sprite, width: i32, height: i32) -> (i32, i32) {
+    let (mut left, mut top, mut right, mut bottom) = (mark.w, mark.h, 0, 0);
+    for (index, pixel) in mark.px.iter().enumerate() {
+        if pixel >> 24 > 16 {
+            let (x, y) = (index as i32 % mark.w, index as i32 / mark.w);
+            left = left.min(x);
+            top = top.min(y);
+            right = right.max(x + 1);
+            bottom = bottom.max(y + 1);
+        }
+    }
+    if left >= right || top >= bottom {
+        return ((width - mark.w) / 2, (height - mark.h) / 2);
+    }
+    let half = |v: i32| (v as f32 / 2.0).round() as i32;
+    (half(width - left - right), half(height - top - bottom))
+}
+
 /// The pixels of a ring with a user's icon in its middle, fully opaque: the piece's own alpha
 /// dims them once (asleep devices).
 fn compose_ring(base: &Mask, arc: &Mask, sprite: &batteryhub::custom_icon::Sprite, base_color: COLORREF, arc_color: COLORREF) -> Vec<u32> {
@@ -2011,6 +2115,51 @@ fn bar_mask(w: i32, h: i32) -> Mask {
         })
         .collect();
     Mask { w, h, a }
+}
+
+#[derive(Clone, Copy)]
+struct CodexGrid {
+    left: i32,
+    top: i32,
+    step: i32,
+    cell: i32,
+}
+
+fn codex_heatmap_cell(size: i32) -> Mask {
+    let mut mask = Mask { w: size, h: size, a: vec![255; (size * size) as usize] };
+    if size >= 5 {
+        let last = size as usize - 1;
+        for corner in [0, last, last * size as usize, mask.a.len() - 1] {
+            mask.a[corner] = 0;
+        }
+    }
+    mask
+}
+
+fn codex_level_color(remaining: u8, light: bool) -> COLORREF {
+    match remaining {
+        0..=CODEX_LOW_QUOTA => ui::low_color(light),
+        21..=50 if light => rgb(145, 96, 0),
+        21..=50 => rgb(255, 228, 70),
+        _ => ui::charging_color(light),
+    }
+}
+
+fn codex_arc_color(remaining: u8, light: bool) -> COLORREF {
+    if remaining <= CODEX_LOW_QUOTA { ui::low_color(light) } else { rgb(255, 255, 255) }
+}
+
+impl CodexGrid {
+    fn day_at(self, point: POINT) -> Option<usize> {
+        let (x, y) = (point.x - self.left, point.y - self.top);
+        if x < 0 || y < 0 || x >= self.step * codex_usage::WEEKS as i32 || y >= self.step * 7 {
+            return None;
+        }
+        if x % self.step >= self.cell || y % self.step >= self.cell {
+            return None;
+        }
+        Some((x / self.step * 7 + y / self.step) as usize)
+    }
 }
 
 impl Piece {
@@ -2397,8 +2546,8 @@ impl App {
         }
         // Every copy on another monitor: rendered for its own taskbar.
         let copies: Vec<(HWND, HWND)> = self.mirrors.iter().chain(self.parked.iter()).copied().collect();
-        let sensors = self.sensor_strips.clone();
-        self.views.retain(|k, _| copies.iter().chain(sensors.iter()).any(|c| c.1.0 as isize == *k));
+        let auxiliary: Vec<_> = self.aux_strips().collect();
+        self.views.retain(|k, _| copies.iter().chain(&auxiliary).any(|c| c.1.0 as isize == *k));
         let mut grown = Vec::new();
         for (bar, strip) in copies {
             let key = strip.0 as isize;
@@ -2433,6 +2582,7 @@ impl App {
             }
         }
         self.paint_sensors();
+        self.paint_codex();
         self.sync_slide_timer();
         self.sync_charge_timer();
         self.prune_ring_charge();
@@ -2452,7 +2602,7 @@ impl App {
         }
         // A devices' widget that changed size moves the sensors' one beside it at once.
         if (resized || !grown.is_empty()) && self.drag.is_none() {
-            for (bar, strip) in self.sensor_strips.clone() {
+            for (bar, strip) in auxiliary {
                 self.place_widget(bar, strip);
             }
         }
@@ -2477,6 +2627,9 @@ impl App {
 
     /// Device `i` of the widget in `strip` (its hit ranges count that way).
     fn strip_device(&self, strip: HWND, i: usize) -> Option<DeviceStatus> {
+        if i == CODEX_HIT {
+            return None;
+        }
         if self.is_sensor(strip) { self.sensor_list(self.bar_of(strip)).into_iter().nth(i) } else { self.visible_at(i).cloned() }
     }
 
@@ -2518,6 +2671,26 @@ impl App {
         }
         self.sync_slide_timer();
         self.sync_ring_charge_timer();
+    }
+
+    fn paint_codex(&mut self) {
+        let items = [Item { key: CODEX_KEY.into(), dev: None, vis: Some(CODEX_HIT), f: 1.0, p: 1.0 }];
+        for (bar, strip) in self.codex_strips.clone() {
+            let key = strip.0 as isize;
+            let mut view = self.views.remove(&key).unwrap_or_default();
+            let before = view.size;
+            let mut target = self.bar_target(bar);
+            target.shift_y = self.layout_of(strip).offset_y as f32;
+            let look = self.look_for_bar(bar);
+            self.with_look(&look, |a| a.render(&mut view, &items, target, strip));
+            let resized = before != view.size;
+            self.views.insert(key, view);
+            if resized {
+                self.place_widget(bar, strip);
+            } else if !self.popping(strip) {
+                self.push(strip);
+            }
+        }
     }
 
     /// Some sensor is appearing or leaving.
@@ -2563,43 +2736,58 @@ impl App {
                 bars.push(self.taskbar);
             }
             bars.extend(self.mirrors.iter().map(|m| m.0));
-            // One turned off stays until its sensors have popped out.
-            bars.retain(|&b| {
-                self.look_for_bar(b).sources.any() || self.sensor_strips.iter().any(|m| m.0 == b && self.view(m.1).is_some_and(|v| !v.shown.is_empty()))
-            });
         }
+        let codex_bars = if self.show_codex { bars.clone() } else { Vec::new() };
+        // A sensor strip stays until its last sensor has popped out.
+        bars.retain(|&b| {
+            self.look_for_bar(b).sources.any() || self.sensor_strips.iter().any(|m| m.0 == b && self.view(m.1).is_some_and(|v| !v.shown.is_empty()))
+        });
+        let sensors = std::mem::take(&mut self.sensor_strips);
+        let codex = std::mem::take(&mut self.codex_strips);
+        let (sensors, sensors_added) = self.sync_aux_strips(sensors, &bars);
+        let (codex, codex_added) = self.sync_aux_strips(codex, &codex_bars);
+        self.sensor_strips = sensors;
+        self.codex_strips = codex;
+        self.sync_sensor_thread();
+        if sensors_added {
+            self.paint_sensors();
+        }
+        if codex_added {
+            self.paint_codex();
+        }
+        for (bar, strip) in self.aux_strips().collect::<Vec<_>>() {
+            self.place_widget(bar, strip);
+        }
+    }
+
+    fn sync_aux_strips(&mut self, previous: Vec<(HWND, HWND)>, bars: &[HWND]) -> (Vec<(HWND, HWND)>, bool) {
         // On the main taskbar a child of it, like the devices' widget: it goes behind a game with
         // the taskbar and comes back with it. As a window of its own it flashed over the game and
         // stayed away when the taskbar came up. A segmented taskbar would cut a child off. On the
         // others only while they hide themselves, like the devices' copies there.
         let (taskbar, popup, hides) = (self.taskbar, self.strip_popup, taskbar_autohides());
         let child = |bar: HWND| (if bar == taskbar { !popup } else { hides }) && !segmented(bar);
-        for (bar, strip) in std::mem::take(&mut self.sensor_strips) {
+        let mut strips = Vec::new();
+        for (bar, strip) in previous {
             if bars.contains(&bar) && (strip_on(bar, strip, child(bar)) || (strip_on(bar, strip, true) && slid_away(bar))) {
-                self.sensor_strips.push((bar, strip));
+                strips.push((bar, strip));
             } else {
-                self.drop_sensor_strip(strip);
+                self.drop_aux_strip(strip);
             }
         }
         let mut added = false;
-        for bar in bars {
-            if !self.sensor_strips.iter().any(|m| m.0 == bar)
+        for &bar in bars {
+            if !strips.iter().any(|m| m.0 == bar)
                 && let Some(strip) = (if child(bar) { create_strip(bar) } else { create_copy(bar) })
             {
-                self.sensor_strips.push((bar, strip));
+                strips.push((bar, strip));
                 added = true;
             }
         }
-        self.sync_sensor_thread();
-        if added {
-            self.paint_sensors();
-        }
-        for (bar, strip) in self.sensor_strips.clone() {
-            self.place_widget(bar, strip);
-        }
+        (strips, added)
     }
 
-    fn drop_sensor_strip(&mut self, strip: HWND) {
+    fn drop_aux_strip(&mut self, strip: HWND) {
         if self.tip_on == strip || self.card_pinned.as_ref().is_some_and(|p| p.1 == strip) {
             self.hide_tip();
         }
@@ -2836,7 +3024,14 @@ impl App {
         let mut pieces: Vec<Piece> = Vec::new();
         for (i, it) in items.iter().enumerate() {
             let Some(d) = &it.dev else {
-                if it.key == REFRESH_KEY {
+                if it.key == CODEX_KEY {
+                    let size = px(28.0).max(1);
+                    let pixels = self.codex_icon(size);
+                    let glow = self.codex_prefs.glow;
+                    let a = if glow { pixels.iter().map(|p| (p >> 24) as u8).collect() } else { Vec::new() };
+                    let m = Mask { w: size, h: size, a };
+                    pieces.push(Piece { rgba: Some(pixels), whole: true, glow, ..Piece::new(Some(i), m, self.codex_ring_color(), 255, 0) });
+                } else if it.key == REFRESH_KEY {
                     // Refresh started from the menu: a small refresh glyph until it finishes.
                     pieces.push(Piece::new(Some(i), mask("\u{E72C}", bolt, light), fg, 170, 0));
                 } else {
@@ -3648,7 +3843,7 @@ impl App {
     fn pop_changed(&mut self, strip: HWND) {
         let bar = self.bar_of(strip);
         let widgets: Vec<(HWND, HWND)> =
-            std::iter::once((self.taskbar, self.strip)).chain(self.mirrors.iter().chain(&self.sensor_strips).copied()).collect();
+            std::iter::once((self.taskbar, self.strip)).chain(self.mirrors.iter().copied()).chain(self.aux_strips()).collect();
         for (b, w) in widgets {
             if (self.mirroring || b == bar) && !w.0.is_null() && unsafe { IsWindowVisible(w).as_bool() } {
                 self.start_pop(w, false);
@@ -3706,19 +3901,36 @@ impl App {
         self.sensor_strips.iter().any(|m| m.1 == strip)
     }
 
+    fn is_codex(&self, strip: HWND) -> bool {
+        self.codex_strips.iter().any(|m| m.1 == strip)
+    }
+
+    fn aux_strips(&self) -> impl Iterator<Item = (HWND, HWND)> + '_ {
+        self.sensor_strips.iter().chain(&self.codex_strips).copied()
+    }
+
+    fn is_aux_strip(&self, strip: HWND) -> bool {
+        self.aux_strips().any(|m| m.1 == strip)
+    }
+
     /// Registry key of the place of the sensors' widget on `bar`.
-    fn sensor_key(&self, bar: HWND) -> String {
-        if self.own_bar(bar) { format!("{}\\Sensors", widget_key(bar)) } else { format!("{SETTINGS_KEY}\\Sensors") }
+    fn aux_layout_key(&self, bar: HWND, codex: bool) -> String {
+        let name = if codex { "Codex" } else { "Sensors" };
+        if self.own_bar(bar) { format!("{}\\{name}", widget_key(bar)) } else { format!("{SETTINGS_KEY}\\{name}") }
     }
 
     /// Place and order of the sensors' widget on `bar` (next to the clock until moved).
     fn sensor_layout(&self, bar: HWND) -> Layout {
-        let key = self.sensor_key(bar);
-        if let Some(lay) = self.sensor_lays.borrow().get(&key) {
+        self.aux_layout(bar, false)
+    }
+
+    fn aux_layout(&self, bar: HWND, codex: bool) -> Layout {
+        let key = self.aux_layout_key(bar, codex);
+        if let Some(lay) = self.aux_lays.borrow().get(&key) {
             return lay.clone();
         }
         let lay = load_layout_at(&key, &self.main_look()).unwrap_or_default();
-        self.sensor_lays.borrow_mut().insert(key, lay.clone());
+        self.aux_lays.borrow_mut().insert(key, lay.clone());
         lay
     }
 
@@ -3729,8 +3941,8 @@ impl App {
 
     /// Place and order of the widget in `strip`.
     fn layout_of(&self, strip: HWND) -> Layout {
-        if self.is_sensor(strip) {
-            return self.sensor_layout(self.bar_of(strip));
+        if self.is_aux_strip(strip) {
+            return self.aux_layout(self.bar_of(strip), self.is_codex(strip));
         }
         if self.own_layout(strip)
             && let Some(lay) = self.view(strip).and_then(|v| v.lay.clone())
@@ -3745,7 +3957,7 @@ impl App {
 
     /// Taskbar of `strip` (the main one for the main strip or an unknown window).
     fn bar_of(&self, strip: HWND) -> HWND {
-        self.mirrors.iter().chain(self.parked.iter()).chain(self.sensor_strips.iter()).find(|m| m.1 == strip).map_or(self.taskbar, |m| m.0)
+        self.mirrors.iter().chain(&self.parked).copied().chain(self.aux_strips()).find(|m| m.1 == strip).map_or(self.taskbar, |m| m.0)
     }
 
     /// Changes the place and order of the widget in `strip` (every widget's while they mirror the
@@ -3754,14 +3966,14 @@ impl App {
         let before = self.layout_of(strip);
         let mut lay = before.clone();
         f(&mut lay);
-        if self.is_sensor(strip) {
-            let key = self.sensor_key(self.bar_of(strip));
+        if self.is_aux_strip(strip) {
+            let key = self.aux_layout_key(self.bar_of(strip), self.is_codex(strip));
             if save {
                 save_layout(&key, &lay);
                 settings::set_order(&key, &lay.order);
             }
             let reorder = lay.order != before.order;
-            self.sensor_lays.borrow_mut().insert(key, lay.clone());
+            self.aux_lays.borrow_mut().insert(key, lay.clone());
             if let Some(v) = self.view_mut(strip) {
                 v.reordered |= reorder;
             }
@@ -3866,7 +4078,7 @@ impl App {
         let mut now = self.layout_of(strip);
         let bar = self.bar_of(strip);
         if keep
-            && self.is_sensor(strip)
+            && self.is_aux_strip(strip)
             && let Some((from, _, to, _)) = self.device_widget_on(bar)
         {
             let mut r = RECT::default();
@@ -3930,15 +4142,22 @@ impl App {
     /// sensors' widget clear of the devices' one (beside it, away from the end it is placed from).
     #[allow(clippy::too_many_arguments)]
     fn spot_left(&self, strip: HWND, bar: HWND, br: RECT, right: i32, w: i32, s: f32, lay: &Layout) -> Option<i32> {
-        let left = self.widget_left(bar, br, right, w, s, lay)?;
-        if self.is_sensor(strip)
-            && let Some((from, _, to, _)) = self.device_widget_on(bar)
-        {
+        let mut left = self.widget_left(bar, br, right, w, s, lay)?;
+        if self.is_aux_strip(strip) {
             let mut end = POINT { x: right, y: br.top };
             unsafe {
                 let _ = ScreenToClient(bar, &mut end);
             }
-            return Some(clear_of_devices(left, w, (from, to), (4.0 * s) as i32, lay, end.x));
+            let gap = (4.0 * s) as i32;
+            if let Some((from, _, to, _)) = self.device_widget_on(bar) {
+                left = clear_of_devices(left, w, (from, to), gap, lay, end.x);
+            }
+            if self.is_codex(strip)
+                && let Some((_, sensor)) = self.sensor_strips.iter().find(|m| m.0 == bar)
+                && let Some((from, _, to, _)) = self.widget_rect_on(bar, *sensor)
+            {
+                left = clear_of_devices(left, w, (from, to), gap, &Layout { dock: 0, ..lay.clone() }, end.x);
+            }
         }
         Some(left)
     }
@@ -4133,7 +4352,7 @@ impl App {
                     break;
                 }
                 after = Some(h);
-                if h != self.strip && !self.is_sensor(h) && is_our_strip(h) {
+                if h != self.strip && !self.is_aux_strip(h) && is_our_strip(h) {
                     dbg_log(&format!("removing orphaned strip {h:?}"));
                     let _ = DestroyWindow(h);
                 }
@@ -4220,7 +4439,7 @@ impl App {
     /// Every widget leaves an auto-hiding taskbar's screen edge to the taskbar.
     fn keep_reveal_edges(&self) {
         let hides = taskbar_autohides();
-        for &(bar, strip) in std::iter::once(&(self.taskbar, self.strip)).chain(&self.mirrors).chain(&self.parked).chain(&self.sensor_strips) {
+        for (bar, strip) in std::iter::once((self.taskbar, self.strip)).chain(self.mirrors.iter().chain(&self.parked).copied()).chain(self.aux_strips()) {
             if !strip.0.is_null() {
                 keep_reveal_edge(bar, strip, hides);
             }
@@ -4328,7 +4547,7 @@ impl App {
             }
         }
         // Drop copies whose taskbar is gone or no longer wanted.
-        let sensors = self.sensor_strips.clone();
+        let auxiliary: Vec<_> = self.aux_strips().collect();
         let all_bars = secondary_taskbars();
         // A taskbar that hides itself moves its children with its animation; a popup over it came up
         // late and lingered (#901, PR #902).
@@ -4407,8 +4626,8 @@ impl App {
                     if h != self.strip
                         && !self.mirrors.iter().any(|m| m.1 == h)
                         && !self.parked.iter().any(|m| m.1 == h)
-                        && !sensors.iter().any(|m| m.1 == h)
-                        && !self.sensor_strips.iter().any(|m| m.1 == h)
+                        && !auxiliary.iter().any(|m| m.1 == h)
+                        && !self.is_aux_strip(h)
                         && !self.popping(h)
                         && is_our_strip(h)
                     {
@@ -4494,8 +4713,10 @@ impl App {
     }
 
     fn drop_mirrors(&mut self) {
-        for (_, strip) in std::mem::take(&mut self.sensor_strips) {
-            self.drop_sensor_strip(strip);
+        let mut auxiliary = std::mem::take(&mut self.sensor_strips);
+        auxiliary.append(&mut self.codex_strips);
+        for (_, strip) in auxiliary {
+            self.drop_aux_strip(strip);
         }
         self.set_primary_hidden(false);
         self.mirror_in.retain(|(h, _, _)| *h == self.strip);
@@ -4621,7 +4842,7 @@ impl App {
             } else if leaving {
                 unsafe {
                     // The main strip, a parked copy and a copy hidden for lack of room wait hidden.
-                    if strip == self.strip || self.parked.iter().chain(self.sensor_strips.iter()).any(|m| m.1 == strip) || self.mirrors.iter().any(|m| m.1 == strip) {
+                    if strip == self.strip || self.parked.iter().any(|m| m.1 == strip) || self.is_aux_strip(strip) || self.mirrors.iter().any(|m| m.1 == strip) {
                         let _ = ShowWindow(strip, SW_HIDE);
                         self.push(strip); // full content again for its next appearance
                     } else if is_our_strip(strip) && !self.mirrors.iter().any(|m| m.1 == strip) {
@@ -4642,7 +4863,7 @@ impl App {
     /// first notification-area item that UI Automation reports (see tray_probe).
     /// Returns true while the copy is hidden because its place is not known yet.
     fn place_mirror(&self, bar: HWND, strip: HWND) -> bool {
-        let sensor = self.is_sensor(strip);
+        let sensor = self.is_aux_strip(strip);
         // The sensors' widget says nothing about the devices' room.
         let forget = |a: &Self| {
             if !sensor {
@@ -4698,6 +4919,12 @@ impl App {
                 let mut top = p.y - size.cy - (2.0 * s) as i32;
                 // The sensors' widget goes above the devices' one.
                 if sensor && let Some((_, above, _, _)) = self.device_widget_on(bar) {
+                    top = top.min(above - size.cy - (4.0 * s) as i32);
+                }
+                if self.is_codex(strip)
+                    && let Some((_, sensor)) = self.sensor_strips.iter().find(|m| m.0 == bar)
+                    && let Some((_, above, _, _)) = self.widget_rect_on(bar, *sensor)
+                {
                     top = top.min(above - size.cy - (4.0 * s) as i32);
                 }
                 let gap = self.layout_of(strip).offset;
@@ -4789,6 +5016,10 @@ impl App {
     /// Where the devices' widget shows on `bar`: (left, top, right, bottom), client coordinates.
     fn device_widget_on(&self, bar: HWND) -> Option<(i32, i32, i32, i32)> {
         let strip = if bar == self.taskbar { self.strip } else { self.mirrors.iter().find(|m| m.0 == bar)?.1 };
+        self.widget_rect_on(bar, strip)
+    }
+
+    fn widget_rect_on(&self, bar: HWND, strip: HWND) -> Option<(i32, i32, i32, i32)> {
         unsafe {
             if strip.0.is_null() || !IsWindowVisible(strip).as_bool() {
                 return None;
@@ -4891,13 +5122,17 @@ impl App {
         if wanted.is_empty() {
             wanted.push(("\u{0}none".into(), "-".into(), normal, -1, tr("BatteryHub: no devices found")));
         }
+        if self.show_codex {
+            wanted.push((CODEX_KEY.into(), String::new(), normal, -1, self.codex_tooltip()));
+        }
         let keep: HashSet<String> = wanted.iter().map(|w| w.0.clone()).collect();
         let stale: Vec<String> = self.tray.keys().filter(|k| !keep.contains(*k)).cloned().collect();
         for k in stale {
             self.remove_tray_icon(&k);
         }
         for (key, text, color, level, tip) in wanted {
-            let Some(icon) = ui::number_icon(&text, color, level, size, light) else {
+            let icon = if key == CODEX_KEY { ui::pixel_icon(size.max(1), &self.codex_icon(size.max(1))) } else { ui::number_icon(&text, color, level, size, light) };
+            let Some(icon) = icon else {
                 continue;
             };
             // The id comes from the device key, so a device keeps its icon id across restarts and
@@ -4937,7 +5172,7 @@ impl App {
     /// The app's own notification-area icon: shown while the strip has nothing to show because the
     /// empty-strip icon is turned off, so the menu stays a right-click away.
     fn sync_app_icon(&mut self) {
-        let want = self.hide_empty && self.loaded && !self.fallback && self.visible().is_empty();
+        let want = self.hide_empty && self.loaded && !self.fallback && !self.show_codex && self.visible().is_empty();
         unsafe {
             match (want, self.app_icon) {
                 (true, None) => {
@@ -5204,7 +5439,7 @@ impl App {
         let glides = std::mem::take(&mut *self.mirror_glides.borrow_mut());
         let mut going = Vec::new();
         for (strip, from, to, t0) in glides {
-            if !self.mirrors.iter().chain(&self.sensor_strips).any(|m| m.1 == strip) || unsafe { !IsWindowVisible(strip).as_bool() } {
+            if (!self.mirrors.iter().any(|m| m.1 == strip) && !self.is_aux_strip(strip)) || unsafe { !IsWindowVisible(strip).as_bool() } {
                 continue;
             }
             let e = glide_ease(t0);
@@ -5858,14 +6093,26 @@ impl App {
 
     /// Shows the card for device `i` above (or below) its part of `strip`.
     fn show_card(&mut self, i: usize, strip: HWND, from: i32, to: i32) {
-        let Some(d) = self.strip_device(strip, i) else { return };
+        let device = self.strip_device(strip, i);
+        if device.is_none() && !(i == CODEX_HIT && self.show_codex) {
+            return;
+        }
         if self.card.0.is_null() {
             self.card = create_card(self.main);
         }
         if self.card.0.is_null() {
             return;
         }
-        let (content, next) = self.card_content(&d);
+        let (content, next) = match device {
+            Some(device) => self.card_content(&device),
+            None => {
+                if !self.card_anim.showing || self.card_anim.content.as_ref().is_none_or(|c| c.key != CODEX_KEY) {
+                    self.codex_day = None;
+                    self.start_codex_usage();
+                }
+                (self.codex_card_content(), None)
+            }
+        };
         let (w, h) = (content.w, content.h);
         unsafe {
             if let Some(seconds) = next {
@@ -5896,7 +6143,7 @@ impl App {
             let was_shown = self.card_anim.visible && self.card_anim.showing;
             self.card_dpi_hover = None;
             let old_key = self.card_anim.content.as_ref().map(|c| c.key.clone());
-            let same = was_shown && old_key.as_deref() == Some(d.key.as_str());
+            let same = was_shown && old_key.as_deref() == Some(content.key.as_str());
             let old = std::mem::take(&mut self.card_anim);
             // Already open on another device: blend the old card into the new one. A switch while
             // another is still running starts from what is on screen now (no jump back), and the
@@ -6000,9 +6247,10 @@ impl App {
         if self.card_pinned.is_none() || self.card_dismiss != settings::CardDismiss::OutsideClick {
             return;
         }
-        let mut strips = std::iter::once(self.strip)
-            .chain(self.mirrors.iter().chain(&self.parked).chain(&self.sensor_strips).map(|m| m.1));
-        if Self::point_in_window(self.card, pt) || strips.any(|s| Self::point_in_window(s, pt)) {
+        if Self::point_in_window(self.card, pt)
+            || std::iter::once(self.strip).chain(self.mirrors.iter().chain(&self.parked).map(|m| m.1))
+                .chain(self.aux_strips().map(|m| m.1)).any(|s| Self::point_in_window(s, pt))
+        {
             return;
         }
         dbg_log("click outside the card");
@@ -6061,6 +6309,15 @@ impl App {
         }
         self.card_away = None;
         // A sensor's chart has no hours to pick.
+        if content.key == CODEX_KEY {
+            let selected = self.card_point().and_then(|point| self.codex_grid?.day_at(point))
+                .filter(|&day| self.codex_usage.as_ref().is_some_and(|map| day <= map.today));
+            if selected != self.codex_day {
+                self.codex_day = selected;
+                self.refresh_open_card(false);
+            }
+            return;
+        }
         if content.key.starts_with(batteryhub::sysmon::SYS_PREFIX) {
             return;
         }
@@ -6150,6 +6407,14 @@ impl App {
     /// Left click on a DPI chip: the mouse switches to that stage.
     fn card_click(&mut self) {
         let Some(content) = self.card_anim.content.clone() else { return };
+        if content.key == CODEX_KEY {
+            match self.codex_card_button() {
+                Some(true) => self.hide_tip(),
+                Some(false) => self.start_codex_read(),
+                None => {}
+            }
+            return;
+        }
         let Some((slot, _)) = self.card_dpi_slot(&content) else { return };
         let Some(d) = self.devices.get(&content.key) else { return };
         if d.status.dpi.as_ref().map(|s| s.active) == Some(slot) {
@@ -6166,6 +6431,32 @@ impl App {
             batteryhub::drivers::razer::BUSY.store(false, std::sync::atomic::Ordering::Relaxed);
             (key, dpi)
         });
+    }
+
+    fn card_point(&self) -> Option<POINT> {
+        let (mut p, mut rect) = (POINT::default(), RECT::default());
+        unsafe {
+            GetCursorPos(&mut p).ok()?;
+            GetWindowRect(self.card, &mut rect).ok()?;
+        }
+        Some(POINT { x: p.x - rect.left, y: p.y - rect.top })
+    }
+
+    /// True for Close, false for Refresh, None outside the two controls.
+    fn codex_card_button(&self) -> Option<bool> {
+        let content = self.card_anim.content.as_ref().filter(|c| c.key == CODEX_KEY && self.card_anim.showing)?;
+        let point = self.card_point()?;
+        let scale = self.card_anim.scale;
+        let px = |v: f32| (v * scale).round() as i32;
+        let from_right = content.w - point.x;
+        if !(px(10.0)..=px(39.0)).contains(&point.y) {
+            return None;
+        }
+        match from_right {
+            x if (px(10.0)..px(39.0)).contains(&x) => Some(true),
+            x if (px(39.0)..px(67.0)).contains(&x) => Some(false),
+            _ => None,
+        }
     }
 
     /// Right click on a DPI chip: its menu ("Modify DPI") opens at the cursor, and choosing it puts
@@ -6272,7 +6563,8 @@ impl App {
                 (bx, bw) = (cx - ux0, cw);
             }
             (drawn_y, bh) = (cy, ch);
-            layers = vec![(old.clone(), 1.0 - e, ro), (content.clone(), e, rn)];
+            let blur = |item: &CardContent, radius| if item.key == CODEX_KEY { 0 } else { radius };
+            layers = vec![(old.clone(), 1.0 - e, blur(old, ro)), (content.clone(), e, blur(&content, rn))];
             alpha = 255;
             self.card_anim.drawn = (cx, cw);
         } else {
@@ -6285,7 +6577,8 @@ impl App {
             pos = if a.vertical { POINT { x: a.x + d, y: a.y } } else { POINT { x: a.x, y: a.y + d } };
             size = SIZE { cx: content.w, cy: h };
             (bx, bw) = (0, content.w);
-            layers = vec![(content.clone(), 1.0, (r * scale).round() as i32)];
+            let blur = if content.key == CODEX_KEY { 0 } else { (r * scale).round() as i32 };
+            layers = vec![(content.clone(), 1.0, blur)];
             alpha = (fade * 255.0).round() as u8;
             self.card_anim.drawn = (a.x, content.w);
         }
@@ -6391,7 +6684,11 @@ impl App {
         let x = if vertical { y } else { x };
         let hit = self.view(on).and_then(|v| v.hits.iter().find(|h| x >= h.0 && x < h.1).map(|h| (h.2, h.0, h.1)));
         let under = hit.and_then(|h| self.strip_device(on, h.0));
-        let mode = under.as_ref().map_or(settings::HoverMode::Card, |d| settings::hover_mode(SETTINGS_KEY, &d.key));
+        let mode = if hit.is_some_and(|h| h.0 == CODEX_HIT) {
+            self.codex_prefs.hover
+        } else {
+            under.as_ref().map_or(settings::HoverMode::Card, |d| settings::hover_mode(SETTINGS_KEY, &d.key))
+        };
         let mode = hover_card_mode(mode);
         // "Card on click": passing the mouse over the device must not open the card.
         let card_click = under.as_ref().is_some_and(|d| settings::card_on_click(SETTINGS_KEY, &d.key));
@@ -6463,8 +6760,14 @@ impl App {
             }
             return;
         };
-        let Some(key) = self.strip_device(strip, i).map(|d| d.key) else { return };
-        let on = settings::card_on_click(SETTINGS_KEY, &key);
+        let (key, on, dismiss) = if i == CODEX_HIT {
+            (CODEX_KEY.into(), self.codex_prefs.click, self.codex_prefs.dismiss)
+        } else {
+            let Some(key) = self.strip_device(strip, i).map(|d| d.key) else { return };
+            let on = settings::card_on_click(SETTINGS_KEY, &key);
+            let dismiss = settings::card_dismiss(SETTINGS_KEY, &key);
+            (key, on, dismiss)
+        };
         dbg_log(&format!("click: {key} card_on_click={on}"));
         if !on {
             // Clicking a device that does not use a click card is still an interaction elsewhere.
@@ -6480,8 +6783,8 @@ impl App {
         }
         self.tooltip_off();
         self.show_card(i, strip, from, to);
-        self.card_pinned = Some((key.clone(), strip));
-        self.card_dismiss = settings::card_dismiss(SETTINGS_KEY, &key);
+        self.card_pinned = Some((key, strip));
+        self.card_dismiss = dismiss;
         if self.card_dismiss == settings::CardDismiss::OutsideClick {
             self.watch_outside_click();
         } else {
@@ -6495,7 +6798,11 @@ impl App {
     fn tooltip_on(&mut self, i: usize, strip: HWND, from: i32, to: i32) {
         unsafe {
             ui::set_tooltip_theme(self.tip, !self.light);
-            let text = self.strip_device(strip, i).map_or_else(|| tr("BatteryHub: no devices found"), |d| tip_of(&d, self.temperature_unit));
+            let text = if i == CODEX_HIT {
+                self.codex_tooltip()
+            } else {
+                self.strip_device(strip, i).map_or_else(|| tr("BatteryHub: no devices found"), |d| tip_of(&d, self.temperature_unit))
+            };
             let mut text: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
             let mut ti = tool_info(self.main, &mut text);
             SendMessageW(self.tip, TTM_UPDATETIPTEXTW, None, Some(LPARAM(&mut ti as *mut _ as isize)));
@@ -6559,7 +6866,7 @@ impl App {
             return;
         }
         let strips: Vec<HWND> = std::iter::once(self.strip)
-            .chain(self.mirrors.iter().chain(&self.parked).chain(&self.sensor_strips).map(|m| m.1))
+            .chain(self.mirrors.iter().chain(&self.parked).map(|m| m.1)).chain(self.aux_strips().map(|m| m.1))
             .collect();
         for strip in strips {
             if strip.0.is_null() || !unsafe { IsWindow(Some(strip)) }.as_bool() {
@@ -7197,6 +7504,9 @@ impl App {
         }
         self.card_cache.clear();
         self.paint();
+        if self.card_anim.content.as_ref().is_some_and(|c| c.key == CODEX_KEY) {
+            self.refresh_open_card(false);
+        }
         self.send_to_dashboards();
     }
 
@@ -7545,7 +7855,9 @@ impl App {
         if self.is_sensor(strip) != sensor {
             return;
         }
-        let hit = self.view(strip).and_then(|v| v.hits.iter().find(|h| self.strip_device(strip, h.2).is_some_and(|d| d.key == key)).copied());
+        let hit = self.view(strip).and_then(|v| {
+            v.hits.iter().find(|h| if key == CODEX_KEY { h.2 == CODEX_HIT } else { self.strip_device(strip, h.2).is_some_and(|d| d.key == key) }).copied()
+        });
         if let Some((from, to, i)) = hit {
             self.show_card(i, strip, from, to);
         } else if sensor && !self.sensors.iter().any(|s| s.status.key == key) {
@@ -7555,10 +7867,348 @@ impl App {
 }
 
 impl App {
+    fn set_codex_enabled(&mut self, enabled: bool) {
+        if self.show_codex == enabled {
+            return;
+        }
+        self.show_codex = enabled;
+        unsafe {
+            if enabled {
+                SetTimer(Some(self.main), TIMER_CODEX_QUOTA, CODEX_REFRESH_MS, None);
+            } else {
+                let _ = KillTimer(Some(self.main), TIMER_CODEX_QUOTA);
+            }
+        }
+        if enabled {
+            self.codex_marks = codex_quota::desktop_marks();
+            self.start_codex_read();
+        } else {
+            if self.card_anim.content.as_ref().is_some_and(|c| c.key == CODEX_KEY) {
+                self.hide_tip();
+            }
+            self.codex_quota = None;
+            self.codex_error = None;
+            self.codex_usage = None;
+            self.codex_usage_cache = codex_usage::Cache::default();
+            self.codex_day = None;
+            self.codex_grid = None;
+        }
+        self.sync_sensor_strips();
+        self.paint();
+        self.sync_app_icon();
+    }
+
+    fn start_codex_read(&mut self) {
+        if self.show_codex && !self.codex_reading {
+            self.codex_reading = true;
+            batteryhub::window_results::spawn(self.main, WM_CODEX_QUOTA, codex_quota::read);
+        }
+        if self.card_anim.content.as_ref().is_some_and(|c| c.key == CODEX_KEY) && self.card_anim.showing {
+            self.start_codex_usage();
+        }
+    }
+
+    fn start_codex_usage(&mut self) {
+        if self.show_codex && !self.codex_usage_pending {
+            self.codex_usage_pending = true;
+            let cache = std::mem::take(&mut self.codex_usage_cache);
+            batteryhub::window_results::spawn(self.main, WM_CODEX_USAGE, move || cache.read());
+        }
+    }
+
+    fn on_codex_usage(&mut self, (cache, usage): (codex_usage::Cache, Option<codex_usage::Heatmap>)) {
+        self.codex_usage_pending = false;
+        if self.show_codex {
+            self.codex_usage_cache = cache;
+            self.codex_usage = usage;
+            self.refresh_open_card(false);
+        }
+    }
+
+    fn on_codex_quota(&mut self, result: Result<codex_quota::Quota, codex_quota::ReadError>) {
+        self.codex_reading = false;
+        if !self.show_codex {
+            return;
+        }
+        match result {
+            Ok(quota) => {
+                self.codex_quota = Some(quota);
+                self.codex_error = None;
+            }
+            Err(error) => {
+                if matches!(error, codex_quota::ReadError::SignedOut) {
+                    self.codex_quota = None;
+                }
+                self.codex_error = Some(error);
+            }
+        }
+        self.paint();
+        self.refresh_open_card(false);
+    }
+
+    fn codex_windows(&self) -> [Option<codex_quota::Window>; 2] {
+        self.codex_quota.as_ref().map_or([None; 2], |quota| quota.windows)
+    }
+
+    fn codex_name(&self) -> &str {
+        self.names.get(CODEX_PREFERENCE_KEY).map_or("Codex", String::as_str)
+    }
+
+    fn codex_tooltip(&self) -> String {
+        let [session, week] = self.codex_windows().map(|value| value.map_or_else(|| "—".into(), |w| format!("{}%", w.remaining)));
+        format!("{}\n{}  {session}\n{}  {week}", self.codex_name(), tr(CODEX_WINDOWS[0]), tr(CODEX_WINDOWS[1]))
+    }
+
+    fn codex_ring_color(&self) -> COLORREF {
+        let fixed = if self.codex_prefs.by_quota { None } else { settings::icon_rgb(self.codex_prefs.color, 0) };
+        fixed.map_or_else(
+            || if self.light { rgb(20, 20, 20) } else { rgb(245, 245, 245) },
+            |(r, g, b)| rgb(r, g, b),
+        )
+    }
+
+    fn codex_icon(&self, size: i32) -> Vec<u32> {
+        let windows = self.codex_windows();
+        let levels = windows.map(|value| value.map_or(0, |window| window.remaining));
+        let ink = self.codex_ring_color();
+        let mask = || Mask { w: size, h: size, a: Vec::with_capacity((size * size) as usize) };
+        let mut track = [mask(), mask()];
+        let mut fill = [mask(), mask()];
+        for y in 0..size {
+            for x in 0..size {
+                let (base, active) = codex_quota::ring_pixel(x, y, size, levels);
+                for half in 0..2 {
+                    track[half].a.push(base[half]);
+                    fill[half].a.push(active[half]);
+                }
+            }
+        }
+        let mut pixels = vec![0; (size * size) as usize];
+        for half in 0..2 {
+            let level = windows[half].filter(|_| self.codex_prefs.by_quota).map(|window| window.remaining);
+            let color = level.map_or(ink, |remaining| codex_arc_color(remaining, self.light));
+            // A known empty window keeps a red track with no filled arc. Unknown stays neutral.
+            let (track_color, track_alpha) = if level == Some(0) { (color, 150) } else { (ink, 92) };
+            overlay_rgba(&mut pixels, size, &rgba_mask(&track[half], track_color, track_alpha), size, 0, 0);
+            overlay_rgba(&mut pixels, size, &rgba_mask(&fill[half], color, 255), size, 0, 0);
+        }
+        let mark_size = (size as f32 * 0.55).round().max(1.0) as i32;
+        // Matching pixel parity keeps the mark and the ring on the same pixel center.
+        let mark_size = mark_size + (size - mark_size) % 2;
+        let center = self.codex_mark(mark_size);
+        let (x, y) = codex_mark_origin(&center, size, size);
+        overlay_rgba(&mut pixels, size, &center.px, center.w, x, y);
+        pixels
+    }
+
+    fn codex_mark(&self, size: i32) -> batteryhub::custom_icon::Sprite {
+        let mark = self.codex_marks[usize::from(self.light)].as_deref();
+        let load = |path| batteryhub::custom_icon::load(path, size as u32);
+        if let Some(mark) = self.codex_prefs.icon.as_deref().and_then(load).or_else(|| mark.and_then(load)) {
+            return mark;
+        }
+        let ink = if self.light { rgb(20, 20, 20) } else { rgb(245, 245, 245) };
+        let mut a = Vec::with_capacity((size * size) as usize);
+        for y in 0..size {
+            for x in 0..size {
+                let dx = (x as f32 + 0.5) / size as f32;
+                let dy = (y as f32 + 0.5) / size as f32;
+                let arrow = (0.13..=0.48).contains(&dx) && (dx - (0.46 - (dy - 0.44).abs())).abs() < 0.065;
+                let underscore = (0.54..=0.85).contains(&dx) && (0.63..=0.76).contains(&dy);
+                a.push(if arrow || underscore { 255 } else { 0 });
+            }
+        }
+        let px = rgba_mask(&Mask { w: size, h: size, a }, ink, 255);
+        batteryhub::custom_icon::Sprite { w: size, h: size, px }
+    }
+
+    fn codex_status(&self) -> Option<String> {
+        match self.codex_error {
+            Some(codex_quota::ReadError::MissingCli) => Some(tr("Install Codex desktop or the Codex CLI.")),
+            Some(codex_quota::ReadError::SignedOut) => Some(tr("Sign in to Codex with ChatGPT.")),
+            Some(codex_quota::ReadError::Unavailable) => Some(tr("Could not refresh Codex quota.")),
+            None if self.codex_quota.is_none() => Some(tr("Reading Codex quota…")),
+            None => None,
+        }
+    }
+
+    fn codex_card_content(&mut self) -> Rc<CardContent> {
+        self.ensure_fonts();
+        let s = self.scale();
+        let px = |v: f32| (v * s).round() as i32;
+        let (w, pad) = (px(360.0), px(18.0));
+        let room = w - pad * 2;
+        let light = self.light;
+        let (fg, dim, track) = if light { (rgb(24, 24, 24), rgb(94, 94, 94), rgb(208, 208, 208)) } else { (rgb(247, 247, 247), rgb(182, 182, 182), rgb(72, 72, 72)) };
+        let fonts = self.fonts.as_ref().unwrap();
+        let (title, body, small, icon_font) = (fonts.card_name, fonts.card_small, fonts.card_small, fonts.card_icon);
+        let quota = self.codex_quota.as_ref();
+        let credits = quota.and_then(|q| q.credits.as_deref()).unwrap_or("—");
+        let status = self.codex_status();
+        let bar_h = px(5.0).max(2);
+        let h = px(500.0);
+        let mut cv = Canvas { w, h, px: vec![0; (w * h) as usize] };
+        let icon_size = px(30.0).max(1);
+        let mark = self.codex_mark(icon_size);
+        let title_x = pad + icon_size + px(8.0);
+        let max_name = w - px(69.0) - title_x;
+        let heading = card_age_mask(self.codex_name(), title, light, max_name * 2 / 3).unwrap_or_else(|| mask("Codex", title, light));
+        let plan_x = title_x + heading.w + px(6.0);
+        let plan = quota.and_then(|q| q.plan.clone()).filter(|p| p != "unknown").and_then(|mut plan| {
+            if let Some(initial) = plan.get_mut(..1) {
+                initial.make_ascii_uppercase();
+            }
+            card_age_mask(&plan, title, light, w - px(69.0) - plan_x)
+        });
+        let title_h = heading.h.max(plan.as_ref().map_or(0, |m| m.h));
+        let email = quota.and_then(|q| q.email.as_deref()).and_then(|s| card_age_mask(s, small, light, w - pad - title_x));
+        let text_h = title_h + email.as_ref().map_or(0, |m| px(6.0) + m.h);
+        let header_h = text_h.max(icon_size);
+        let header_y = pad + (header_h - text_h) / 2;
+        let (mark_x, mark_y) = codex_mark_origin(&mark, icon_size, header_h);
+        cv.draw_rgba(&mark.px, mark.w, pad + mark_x, pad + mark_y, 255);
+        cv.draw(&heading, title_x, header_y + (title_h - heading.h) / 2, fg, 255);
+        if let Some(plan) = plan {
+            cv.draw(&plan, plan_x, header_y + (title_h - plan.h) / 2, ui::charging_color(light), 255);
+        }
+        if let Some(email) = email {
+            cv.draw(&email, title_x, header_y + title_h + px(6.0), dim, 255);
+        }
+        for (icon, right) in [(ui::glyph::REFRESH, 53.0), ('\u{E711}', 24.0)] {
+            let button = mask(&icon.to_string(), icon_font, light);
+            cv.draw(&button, w - px(right) - button.w / 2, px(24.0) - button.h / 2, dim, 255);
+        }
+        let mut y = pad + header_h + px(21.0);
+        let now = batteryhub::history::now_secs();
+        let today = batteryhub::dashboard::local(now);
+        let local_time = |at| {
+            let local = batteryhub::dashboard::local(at);
+            let clock = format!("{:02}:{:02}", local.hour, local.minute);
+            if local.year == today.year && local.month == today.month && local.day == today.day {
+                clock
+            } else {
+                format!("{:02}-{:02} {clock}", local.month, local.day)
+            }
+        };
+        for (label, window) in CODEX_WINDOWS.into_iter().zip(self.codex_windows()) {
+            let name = mask(&tr(label), body, light);
+            let (value, color) = window.map_or_else(|| ("—".into(), dim), |window| {
+                let color = codex_level_color(window.remaining, light);
+                (format!("{}%", window.remaining), color)
+            });
+            let value = mask(&value, body, light);
+            let value_x = w - pad - value.w;
+            let reset_x = pad + name.w + px(10.0);
+            let reset = window.and_then(|v| v.resets_at).filter(|&at| at > now).and_then(|reset| {
+                let label = if reset - now >= 86_400 {
+                    trf("Resets in {time}", &[("time", &fmt_hours((reset - now) as f64 / 3600.0))])
+                } else {
+                    trf("Resets at {time}", &[("time", &local_time(reset))])
+                };
+                card_age_mask(&label, small, light, value_x - reset_x - px(8.0))
+            });
+            let row_h = name.h.max(value.h).max(reset.as_ref().map_or(0, |m| m.h));
+            cv.draw(&name, pad, y + (row_h - name.h) / 2, fg, 255);
+            cv.draw(&value, value_x, y + (row_h - value.h) / 2, color, 255);
+            if let Some(reset) = reset {
+                cv.draw(&reset, reset_x, y + (row_h - reset.h) / 2, dim, 255);
+            }
+            let bar_y = y + row_h + px(7.0);
+            cv.draw(&bar_mask(room, bar_h), pad, bar_y, track, 255);
+            if let Some(window) = window.filter(|win| win.remaining > 0) {
+                let filled = (room * i32::from(window.remaining) + 50) / 100;
+                cv.draw(&bar_mask(filled.max(1), bar_h), pad, bar_y, color, 255);
+            }
+            y = bar_y + bar_h + px(17.0);
+        }
+        y += px(4.0);
+        let credit_label = mask(&tr("Codex credits"), body, light);
+        let balance = mask(credits, body, light);
+        let credit_row_h = balance.h.max(credit_label.h);
+        cv.draw(&credit_label, pad, y + (credit_row_h - credit_label.h) / 2, fg, 255);
+        cv.draw(&balance, w - pad - balance.w, y + (credit_row_h - balance.h) / 2, fg, 255);
+        y += credit_row_h;
+        if let Some((count, expiry)) = quota.and_then(|q| q.reset_credits).filter(|&(count, _)| count > 0) {
+            let count = trf("{count} reset credits", &[("count", &count.to_string())]);
+            let label = expiry.map_or_else(|| count.clone(), |at| format!("{count}  ·  {}", trf("Earliest expiry {time}", &[("time", &local_time(at))])));
+            if let Some(line) = card_age_mask(&label, small, light, room) {
+                y += px(10.0);
+                cv.draw(&line, pad, y, dim, 255);
+                y += line.h;
+            }
+        }
+        if let Some((pace, eta)) = self.codex_windows()[1].and_then(|week| codex_quota::pace(week, now)) {
+            let digits = if pace >= 10.0 { 0 } else if pace >= 1.0 { 1 } else { 2 };
+            let rate = batteryhub::i18n::decimal(pace, digits);
+            let pace = trf("~{rate}% per workday", &[("rate", &rate)]);
+            let label = eta.map_or_else(|| pace.clone(), |at| format!("{pace}  ·  {}", trf("Estimated limit {time}", &[("time", &local_time(at))])));
+            if let Some(line) = card_age_mask(&label, small, light, room) {
+                let color = if eta.is_some() { if light { rgb(145, 96, 0) } else { rgb(255, 228, 70) } } else { dim };
+                y += px(10.0);
+                cv.draw(&line, pad, y, color, 255);
+                y += line.h;
+            }
+        }
+        y += px(18.0);
+        let title = mask(&tr("Local token usage"), body, light);
+        cv.draw(&title, pad, y, fg, 255);
+        let step = (room / codex_usage::WEEKS as i32).max(1);
+        let cell_size = (step - px(3.0)).max(1);
+        let grid = CodexGrid { left: pad, top: y + title.h + px(10.0), step, cell: cell_size };
+        self.codex_grid = Some(grid);
+        let cell = codex_heatmap_cell(cell_size);
+        let heatmap = self.codex_usage.as_ref();
+        let max = heatmap.map_or(0, |grid| grid.counts.iter().copied().max().unwrap_or(0));
+        let selected = heatmap.map(|grid| self.codex_day.filter(|&i| i <= grid.today).unwrap_or(grid.today));
+        for i in 0..codex_usage::WEEKS * 7 {
+            if heatmap.is_some_and(|grid| i > grid.today) {
+                break;
+            }
+            let tokens = heatmap.map_or(0, |grid| grid.counts[i]);
+            let color = if tokens > 0 {
+                let strength = ((tokens as f64).log10() / (max as f64).log10().max(1.0)).powi(3) as f32;
+                mix_color(track, ui::charging_color(light), (0.35 + strength * 0.65).min(1.0))
+            } else { track };
+            let (x, y) = (grid.left + (i / 7) as i32 * grid.step, grid.top + (i % 7) as i32 * grid.step);
+            cv.draw(&cell, x, y, color, 255);
+        }
+        let details = match (heatmap, selected) {
+            (Some(grid), Some(index)) => {
+                let tokens = grid.counts[index];
+                let value = [(1_000_000_000, "B"), (1_000_000, "M"), (1000, "K")].into_iter().find(|&(unit, _)| tokens >= unit)
+                    .map_or_else(|| tokens.to_string(), |(unit, suffix)| format!("{}{suffix}", batteryhub::i18n::decimal(tokens as f64 / unit as f64, 1)));
+                let day = codex_usage::date_label(grid.starts_on + index as u64);
+                format!("{day}  ·  {}", trf("{count} tokens", &[("count", &value)]))
+            }
+            _ if self.codex_usage_pending => tr("Reading local token usage…"),
+            _ => tr("No local token usage"),
+        };
+        y = grid.top + grid.step * 6 + grid.cell + px(10.0);
+        if let Some(details) = card_age_mask(&details, small, light, room) {
+            cv.draw(&details, pad, y, dim, 255);
+        }
+        y += px(15.0);
+        if let Some(quota) = quota {
+            let footer = mask(&trf("Last updated {time}", &[("time", &local_time(quota.updated_at))]), small, light);
+            y += px(7.0);
+            cv.draw(&footer, w - pad - footer.w, y, dim, 255);
+            y += footer.h;
+        }
+        if let Some(status) = status.and_then(|text| card_age_mask(&text, small, light, room)) {
+            y += px(10.0);
+            cv.draw(&status, pad, y, dim, 255);
+            y += status.h;
+        }
+        let h = (y + pad).min(cv.h);
+        cv.px.truncate((w * h) as usize);
+        Rc::new(CardContent { sig: 0, key: CODEX_KEY.into(), w, h, px: cv.px, half: std::cell::OnceCell::new(), dpi_hits: Vec::new() })
+    }
+
     /// Re-reads the taskbar theme and TaskbarOffset (start-up and WM_SETTINGCHANGE only).
     fn refresh_settings(&mut self) {
         settings::forget_obsolete_merges(SETTINGS_KEY);
         self.light = ui::taskbar_is_light();
+        self.codex_prefs = CodexPreferences::read();
         self.offset = batteryhub::util::reg_get_dword(SETTINGS_KEY, "TaskbarOffset").unwrap_or(0);
         let side = batteryhub::util::reg_get_dword(SETTINGS_KEY, "WidgetLeft").unwrap_or(0);
         self.side = side.min(SIDE_FREE);
@@ -8489,6 +9139,119 @@ unsafe fn show_dpi_menu(owner: HWND) -> bool {
     }
 }
 
+impl App {
+    fn codex_menu_strip(&self) -> HWND {
+        let bar = self.bar_of(self.menu_on);
+        self.codex_strips.iter().find(|entry| entry.0 == bar).or_else(|| self.codex_strips.first()).map_or(HWND::default(), |entry| entry.1)
+    }
+
+    fn append_codex_menu(&self, menu: HMENU, icons: &mut ui::MenuIcons, strip: HWND) -> bool {
+        if !self.show_codex {
+            return false;
+        }
+        unsafe {
+            let Ok(sub) = CreatePopupMenu() else { return false };
+            let check = |on| if on { MF_CHECKED } else { MF_UNCHECKED };
+            let enabled = |on| if on { MF_ENABLED } else { MF_GRAYED };
+            let item = |parent, id, flags, text: &str| {
+                let _ = AppendMenuW(parent, MF_STRING | flags, id, &windows::core::HSTRING::from(text));
+            };
+            let separator = |parent| { let _ = AppendMenuW(parent, MF_SEPARATOR, 0, windows::core::PCWSTR::null()); };
+            let popup = |parent, child: HMENU, text: &str, flags, icon, icons: &mut ui::MenuIcons| {
+                ui::MenuIcons::check_or_icon(child);
+                let position = GetMenuItemCount(Some(parent));
+                item(parent, child.0 as usize, MF_POPUP | flags, text);
+                icons.set(parent, position as u32, true, icon);
+            };
+            let prefs = &self.codex_prefs;
+            for line in self.codex_tooltip().lines().skip(1) {
+                item(sub, 0, MF_GRAYED, line);
+            }
+            separator(sub);
+            for (id, label, flags, icon) in [
+                (ID_CODEX_REFRESH, n_("Refresh Codex quota"), enabled(!self.codex_reading), ui::glyph::REFRESH),
+                (ID_CODEX_QUOTA, n_("Show on the taskbar"), MF_CHECKED, ui::glyph::VIEW),
+                (ID_CODEX_RENAME, n_("Rename device..."), MF_ENABLED, ui::glyph::RENAME),
+                (ID_CODEX_RESET_NAME, n_("Use the device's own name"), enabled(self.names.contains_key(CODEX_PREFERENCE_KEY)), ui::glyph::RESET),
+            ] {
+                item(sub, id, flags, &tr(label));
+                icons.set(sub, id as u32, false, icon);
+            }
+            separator(sub);
+            if let Ok(colors) = CreatePopupMenu() {
+                item(colors, ID_CODEX_COLOR_BY_QUOTA, check(prefs.by_quota), &tr("Colour by quota"));
+                separator(colors);
+                let fixed = |on| check(!prefs.by_quota && on);
+                item(colors, ID_CODEX_COLOR_TASKBAR, fixed(prefs.color == settings::IconColor::Taskbar), &tr("Taskbar colour"));
+                let custom = settings::icon_rgb(prefs.color, 0).is_some_and(|rgb| !settings::PRESETS.iter().any(|&(_, preset)| preset == rgb));
+                for (i, &(label, (r, g, b))) in settings::PRESETS.iter().enumerate() {
+                    item(colors, ID_CODEX_COLOR_PRESET + i, fixed(prefs.color == settings::IconColor::Rgb(r, g, b)), &tr(label));
+                }
+                item(colors, ID_CODEX_COLOR_CUSTOM, fixed(custom), &tr("Custom colour..."));
+                popup(sub, colors, &tr("Icon colour"), MF_ENABLED, ui::glyph::COLOR, icons);
+            }
+            for (id, label, flags, icon) in [
+                (ID_CODEX_CUSTOM_ICON, n_("Custom icon..."), MF_ENABLED, ui::glyph::PICTURE),
+                (ID_CODEX_RESET_ICON, n_("Use the built-in icon"), enabled(prefs.icon.is_some()), ui::glyph::RESET),
+                (ID_CODEX_GLOW, n_("Glowing icon"), check(prefs.glow), ui::glyph::GLOW),
+            ] {
+                item(sub, id, flags, &tr(label));
+                icons.set(sub, id as u32, false, icon);
+            }
+            separator(sub);
+            if let Ok(hover) = CreatePopupMenu() {
+                for (id, label, mode) in [
+                    (ID_CODEX_HOVER_CARD, n_("Card with details"), settings::HoverMode::Card),
+                    (ID_CODEX_HOVER_TIP, n_("Only the name and level (tooltip)"), settings::HoverMode::Tip),
+                    (ID_CODEX_HOVER_OFF, n_("Nothing"), settings::HoverMode::Off),
+                ] {
+                    item(hover, id, check(prefs.hover == mode), &tr(label));
+                }
+                popup(sub, hover, &tr("On hover"), MF_ENABLED, ui::glyph::INFO, icons);
+            }
+            item(sub, ID_CODEX_CARD_CLICK, check(prefs.click), &tr("Card on click"));
+            icons.set(sub, ID_CODEX_CARD_CLICK as u32, false, ui::glyph::TOUCH);
+            if let Ok(close) = CreatePopupMenu() {
+                item(close, ID_CODEX_CLOSE_AWAY, check(prefs.dismiss == settings::CardDismiss::Away), &tr("When the mouse leaves the card"));
+                item(close, ID_CODEX_CLOSE_CLICK, check(prefs.dismiss == settings::CardDismiss::OutsideClick), &tr("When I click elsewhere (like Control Center)"));
+                popup(sub, close, &tr("Close the card"), enabled(prefs.click), ui::glyph::SETTINGS, icons);
+            }
+            if let Ok(position) = CreatePopupMenu() {
+                let visible = !strip.0.is_null();
+                let vertical = visible && self.strip_vertical(strip);
+                let offset = self.layout_of(strip).offset;
+                item(position, ID_CODEX_POSITION_MOVE, enabled(visible && !vertical), &tr("Change position (move it, then click)"));
+                let (back, next) = if vertical { (tr("Move 10 px up"), tr("Move 10 px down")) } else { (tr("Move 10 px left"), tr("Move 10 px right")) };
+                item(position, ID_CODEX_POSITION_LEFT, enabled(visible && (!vertical || offset < POSITION_MAX)), &back);
+                item(position, ID_CODEX_POSITION_RIGHT, enabled(visible && (!vertical || offset > 0)), &next);
+                item(position, ID_CODEX_POSITION_RESET, enabled(visible), &tr("Next to the notification area"));
+                popup(sub, position, &tr("Position on the taskbar"), enabled(visible), ui::glyph::SETTINGS, icons);
+            }
+            let name = self.codex_name();
+            let label = if name == "Codex" { "Codex".into() } else { format!("{name} (Codex)") };
+            popup(menu, sub, &label, MF_ENABLED, ui::glyph::STATISTICS, icons);
+            true
+        }
+    }
+
+    fn step_codex_position(&mut self, strip: HWND, delta: i32) {
+        if self.strip_vertical(strip) {
+            self.change_layout(strip, true, |layout| layout.offset = layout.offset.saturating_add_signed(-delta).min(POSITION_MAX));
+            return;
+        }
+        let bar = self.bar_of(strip);
+        if let Some((left, _, _, _)) = self.widget_rect_on(bar, strip) {
+            let scale = self.view(strip).map_or(1.0, |view| view.scale.max(0.01));
+            let base = (left as f32 / scale).round() as i32;
+            self.change_layout(strip, true, |layout| {
+                layout.side = SIDE_FREE;
+                layout.free_x = (base + delta).max(0);
+                layout.dock = 0;
+            });
+        }
+    }
+}
+
 unsafe fn show_menu(from: Option<HWND>) {
     unsafe {
         // One menu at a time. While it is up, `MENU_OPEN` also keeps the widget from popping out
@@ -8527,7 +9290,11 @@ unsafe fn show_menu(from: Option<HWND>) {
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
             // One submenu per device: dashboard, history, statistics, rename and its warnings.
             settings::append_device_menus(menu, &devices, &off, SETTINGS_KEY, &renamed, &hidden, vertical, units, &mut icons);
-            if !devices.is_empty() {
+            let (has_codex, codex_strip) = with_app(|a| {
+                let strip = a.codex_menu_strip();
+                (a.append_codex_menu(menu, &mut icons, strip), strip)
+            }).unwrap_or_default();
+            if !devices.is_empty() || has_codex {
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
             }
             let _ = AppendMenuW(menu, MF_STRING, ID_REFRESH_DEVICES, &windows::core::HSTRING::from(tr("Refresh devices")));
@@ -8621,6 +9388,8 @@ unsafe fn show_menu(from: Option<HWND>) {
                 icons.set(widget, ID_SYSTEM_STATS as u32, false, ui::glyph::CHIP);
                 let _ = AppendMenuW(widget, MF_STRING | check(look.sources.net), ID_NETWORK_SPEED, &windows::core::HSTRING::from(tr("Show network speed")));
                 icons.set(widget, ID_NETWORK_SPEED as u32, false, ui::glyph::WIFI);
+                let show_codex = with_app(|a| a.show_codex).unwrap_or_default();
+                let _ = AppendMenuW(widget, MF_STRING | check(show_codex), ID_CODEX_QUOTA, &windows::core::HSTRING::from(tr("Show Codex quota")));
                 if let Ok(sub) = CreatePopupMenu() {
                     ui::MenuIcons::check_or_icon(sub);
                     for (id, label, on) in [
@@ -9092,7 +9861,7 @@ unsafe fn show_menu(from: Option<HWND>) {
                         }
                         a.mirroring = on;
                         save_dword("MirrorWidgets", on as u32);
-                        a.sensor_lays.borrow_mut().clear();
+                        a.aux_lays.borrow_mut().clear();
                         for v in a.views.values_mut() {
                             v.lay = None;
                             v.reordered = true;
@@ -9140,6 +9909,14 @@ unsafe fn show_menu(from: Option<HWND>) {
                 ID_SYSTEM_STATS => {
                     with_app(|a| a.set_look(target, None, |l| l.sources.loads = !l.sources.loads));
                 }
+                ID_CODEX_QUOTA => {
+                    with_app(|a| {
+                        let enabled = !a.show_codex;
+                        save_dword("ShowCodexQuota", u32::from(enabled));
+                        a.set_codex_enabled(enabled);
+                    });
+                }
+                id if (ID_CODEX_REFRESH..ID_CODEX_END).contains(&id) => codex_menu_action(main, codex_strip, id),
                 ID_CPU_TEMPERATURE => {
                     // Switched on with nothing to read it from: administrator rights first.
                     let off = !look.sources.cpu_temp;
@@ -9474,6 +10251,109 @@ fn reset_icon(key: &str) {
         a.card_cache.clear();
         a.paint();
     });
+}
+
+fn codex_menu_action(main: HWND, strip: HWND, id: usize) {
+    use settings::{CardDismiss, HoverMode, IconColor};
+    let key = CODEX_PREFERENCE_KEY;
+    let fixed_color = |color| {
+        let saved = settings::set_icon_color(SETTINGS_KEY, key, color);
+        if saved {
+            save_dword("CodexColourByQuota", 0);
+        }
+        saved
+    };
+    let changed = match id {
+        ID_CODEX_REFRESH => {
+            with_app(|a| a.start_codex_read());
+            return;
+        }
+        ID_CODEX_RENAME => {
+            if let Some(name) = with_app(|a| a.codex_name().to_owned()) {
+                let status = DeviceStatus { name, key: key.into(), ..Default::default() };
+                batteryhub::rename::open(&status, "Codex");
+            }
+            return;
+        }
+        ID_CODEX_RESET_NAME => {
+            if settings::set_name(SETTINGS_KEY, key, None) {
+                with_app(|a| a.reload_names());
+            }
+            return;
+        }
+        ID_CODEX_CUSTOM_ICON => {
+            let Some(path) = (unsafe { choose_icon(main) }) else { return };
+            batteryhub::custom_icon::forget(&path);
+            if batteryhub::custom_icon::load(&path, 64).is_none() {
+                message(main, &tr("The file could not be read as an image."), MB_ICONWARNING);
+                return;
+            }
+            let previous = settings::icon_file(SETTINGS_KEY, key);
+            let saved = settings::set_icon_file(SETTINGS_KEY, key, &path);
+            if saved && let Some(previous) = previous.filter(|old| *old != path) {
+                batteryhub::custom_icon::forget(&previous);
+            }
+            saved
+        }
+        ID_CODEX_RESET_ICON => {
+            let previous = settings::icon_file(SETTINGS_KEY, key);
+            let saved = settings::clear_icon_file(SETTINGS_KEY, key);
+            if saved && let Some(previous) = previous {
+                batteryhub::custom_icon::forget(&previous);
+            }
+            saved
+        }
+        ID_CODEX_GLOW => settings::set_glow(SETTINGS_KEY, key, !settings::glow(SETTINGS_KEY, key)),
+        ID_CODEX_HOVER_CARD => settings::set_hover_mode(SETTINGS_KEY, key, HoverMode::Card),
+        ID_CODEX_HOVER_TIP => settings::set_hover_mode(SETTINGS_KEY, key, HoverMode::Tip),
+        ID_CODEX_HOVER_OFF => settings::set_hover_mode(SETTINGS_KEY, key, HoverMode::Off),
+        ID_CODEX_CARD_CLICK => {
+            let on = with_app(|a| a.codex_prefs.click).unwrap_or(true);
+            save_dword("CodexCardOnClick", u32::from(!on));
+            true
+        }
+        ID_CODEX_CLOSE_AWAY => settings::set_card_dismiss(SETTINGS_KEY, key, CardDismiss::Away),
+        ID_CODEX_CLOSE_CLICK => settings::set_card_dismiss(SETTINGS_KEY, key, CardDismiss::OutsideClick),
+        ID_CODEX_POSITION_MOVE..=ID_CODEX_POSITION_RESET => {
+            with_app(|a| {
+                if !a.is_codex(strip) { return }
+                match id {
+                    ID_CODEX_POSITION_MOVE => a.begin_move(strip),
+                    ID_CODEX_POSITION_LEFT => a.step_codex_position(strip, -10),
+                    ID_CODEX_POSITION_RIGHT => a.step_codex_position(strip, 10),
+                    _ => a.change_layout(strip, true, |layout| {
+                        layout.side = SIDE_RIGHT;
+                        layout.offset = 0;
+                        layout.free_x = 0;
+                        layout.dock = 0;
+                    }),
+                }
+            });
+            return;
+        }
+        ID_CODEX_COLOR_BY_QUOTA => {
+            save_dword("CodexColourByQuota", 1);
+            true
+        }
+        ID_CODEX_COLOR_TASKBAR => fixed_color(IconColor::Taskbar),
+        ID_CODEX_COLOR_CUSTOM => {
+            let current = settings::icon_rgb(settings::icon_color(SETTINGS_KEY, key), 0);
+            let Some((r, g, b)) = (unsafe { choose_color(main, current) }) else { return };
+            fixed_color(IconColor::Rgb(r, g, b))
+        }
+        ID_CODEX_COLOR_PRESET..ID_CODEX_END => {
+            let (r, g, b) = settings::PRESETS[id - ID_CODEX_COLOR_PRESET].1;
+            fixed_color(IconColor::Rgb(r, g, b))
+        }
+        _ => false,
+    };
+    if changed {
+        with_app(|a| {
+            a.codex_prefs = CodexPreferences::read();
+            a.hide_tip();
+            a.paint();
+        });
+    }
 }
 
 fn device_action(d: &DeviceStatus, action: settings::DeviceAction, devices: &[DeviceStatus]) {
@@ -10228,7 +11108,7 @@ extern "system" fn card_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 LRESULT(0)
             }
             WM_SETCURSOR if (lp.0 & 0xFFFF) as u32 == HTCLIENT => {
-                let hand = with_app(|a| a.card_dpi_cursor()).unwrap_or(false);
+                let hand = with_app(|a| a.card_dpi_cursor() || a.codex_card_button().is_some()).unwrap_or(false);
                 SetCursor(LoadCursorW(None, if hand { IDC_HAND } else { IDC_ARROW }).ok());
                 LRESULT(1)
             }
@@ -10403,6 +11283,18 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 }
                 LRESULT(0)
             }
+            WM_CODEX_QUOTA => {
+                if let Some(result) = batteryhub::window_results::take(hwnd, msg, wp) {
+                    with_app(|a| a.on_codex_quota(result));
+                }
+                LRESULT(0)
+            }
+            WM_CODEX_USAGE => {
+                if let Some(result) = batteryhub::window_results::take(hwnd, msg, wp) {
+                    with_app(|a| a.on_codex_usage(result));
+                }
+                LRESULT(0)
+            }
             WM_TIMER if wp.0 == TIMER_CARD => {
                 with_app(|a| a.card_step());
                 LRESULT(0)
@@ -10419,6 +11311,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                             a.start_poll();
                         }
                     }
+                    TIMER_CODEX_QUOTA => a.start_codex_read(),
                     TIMER_DEVCHANGE => {
                         let _ = KillTimer(Some(hwnd), TIMER_DEVCHANGE);
                         a.devchange = true;
@@ -10451,7 +11344,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                         for i in 0..a.mirrors.len() {
                             a.place_mirror_at(i);
                         }
-                        for (bar, strip) in a.sensor_strips.clone() {
+                        for (bar, strip) in a.aux_strips().collect::<Vec<_>>() {
                             a.place_widget(bar, strip);
                         }
                     }
@@ -10518,7 +11411,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                     if a.strip_popup {
                         a.place();
                     }
-                    if !a.mirrors.is_empty() || !a.sensor_strips.is_empty() {
+                    if !a.mirrors.is_empty() || a.aux_strips().next().is_some() {
                         a.sync_mirrors();
                     }
                 });
@@ -10656,7 +11549,10 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 LRESULT(1)
             }
             WM_POWERBROADCAST if wp.0 == PBT_APMRESUMEAUTOMATIC => {
-                with_app(|a| a.alerts_suspended = false);
+                with_app(|a| {
+                    a.alerts_suspended = false;
+                    a.start_codex_read();
+                });
                 if refresh_on_change() {
                     SetTimer(Some(hwnd), TIMER_DEVCHANGE, 5000, None);
                 }
@@ -10706,7 +11602,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                                 // times. Next to the clock the buttons matter only if they reach
                                 // it: one look, once the new one has animated in.
                                 let follows = std::iter::once(a.strip)
-                                    .chain(a.mirrors.iter().chain(&a.sensor_strips).map(|m| m.1))
+                                    .chain(a.mirrors.iter().map(|m| m.1)).chain(a.aux_strips().map(|m| m.1))
                                     .any(|strip| a.layout_of(strip).side != SIDE_RIGHT);
                                 let (looks, every) = if follows { (LEFT_PROBES, 200) } else { (1, 900) };
                                 a.left_probes = looks;
@@ -10857,6 +11753,7 @@ fn main() {
             }
             a.bt_sig = batteryhub::drivers::bluetooth::connection_signature();
             a.start_poll();
+            a.set_codex_enabled(batteryhub::util::reg_get_dword(SETTINGS_KEY, "ShowCodexQuota").unwrap_or(0) != 0);
             batteryhub::sysmon::init(main, WM_SYS_DONE);
             a.sync_sensor_thread();
         });
@@ -10923,6 +11820,56 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn codex_mark_centres_its_visible_bounds() {
+        let mut mark = batteryhub::custom_icon::Sprite { w: 6, h: 6, px: vec![0; 36] };
+        for y in 0..4 {
+            for x in 3..5 {
+                mark.px[y * 6 + x] = 0xFFFF_FFFF;
+            }
+        }
+        mark.px[30] = 0x0100_0000;
+        assert_eq!(codex_mark_origin(&mark, 12, 14), (2, 5));
+    }
+
+    #[test]
+    fn codex_grid_hover_uses_the_rendered_cells() {
+        let grid = CodexGrid { left: 20, top: 120, step: 14, cell: 11 };
+        assert_eq!(grid.day_at(POINT { x: 35, y: 149 }), Some(9));
+        assert_eq!(grid.day_at(POINT { x: 32, y: 149 }), None);
+        assert_eq!(grid.day_at(POINT { x: 35, y: 119 }), None);
+    }
+
+    #[test]
+    fn codex_heatmap_cells_use_only_solid_pixels() {
+        let cell = codex_heatmap_cell(11);
+        assert_eq!([cell.a[0], cell.a[10], cell.a[110], cell.a[120]], [0; 4]);
+        assert!(cell.a[1..10].iter().all(|&alpha| alpha == 255));
+        assert_eq!(cell.a.iter().filter(|&&alpha| alpha == 255).count(), 117);
+    }
+
+    #[test]
+    fn codex_colors_change_at_the_same_thresholds_in_both_themes() {
+        for light in [false, true] {
+            assert_eq!(codex_level_color(0, light), ui::low_color(light));
+            assert_eq!(codex_level_color(20, light), ui::low_color(light));
+            assert_ne!(codex_level_color(21, light), ui::low_color(light));
+            assert_eq!(codex_level_color(21, light), codex_level_color(50, light));
+            assert_eq!(codex_level_color(51, light), ui::charging_color(light));
+        }
+    }
+
+    #[test]
+    fn codex_arc_is_white_unless_its_quota_is_low() {
+        for light in [false, true] {
+            assert_eq!(codex_arc_color(0, light), ui::low_color(light));
+            assert_eq!(codex_arc_color(20, light), ui::low_color(light));
+            for remaining in [21, 50, 51, 100] {
+                assert_eq!(codex_arc_color(remaining, light), rgb(255, 255, 255));
+            }
+        }
+    }
 
     #[test]
     fn stored_releases() {
