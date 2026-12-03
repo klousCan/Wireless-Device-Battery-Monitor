@@ -139,6 +139,110 @@ impl Notifications {
     }
 }
 
+/// Two-stage low-battery sound alert (20% and 10%) with hysteresis (>25% and >15%).
+#[derive(Default)]
+pub struct VoiceAlerts {
+    stages: HashMap<String, u8>,
+}
+
+impl VoiceAlerts {
+    pub fn observe(&mut self, device: &DeviceStatus) -> Option<u8> {
+        if device.is_system() || device.key.starts_with("demo:") || !device.connected || device.asleep || !(0..=100).contains(&device.percent) {
+            return None;
+        }
+        let mut stage = self.stages.get(&device.key).copied().unwrap_or(0);
+        if device.percent > 25 {
+            stage = 0;
+        } else if device.percent > 15 && stage == 2 {
+            stage = 1;
+        }
+        self.stages.insert(device.key.clone(), stage);
+        if device.charging || device.is_full() {
+            return None;
+        }
+        if device.percent <= 10 && stage < 2 {
+            self.stages.insert(device.key.clone(), 2);
+            return Some(10);
+        }
+        if device.percent <= 20 && stage < 1 {
+            self.stages.insert(device.key.clone(), 1);
+            return Some(20);
+        }
+        None
+    }
+}
+
+/// Custom sound path inside the edition data folder.
+pub fn custom_sound_path(data_dir: &std::path::Path) -> std::path::PathBuf {
+    data_dir.join("low-battery.wav")
+}
+
+/// Checks whether a byte slice starts with a valid RIFF/WAVE header.
+pub fn is_valid_wav(bytes: &[u8]) -> bool {
+    bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE"
+}
+
+/// Validates and copies a user-selected `.wav` file into `data_dir/low-battery.wav`.
+pub fn import_low_battery_sound(src: &std::path::Path, data_dir: &std::path::Path) -> Result<String, String> {
+    use std::io::Read;
+
+    let mut header = [0u8; 12];
+    let mut f = std::fs::File::open(src).map_err(|e| e.to_string())?;
+    f.read_exact(&mut header).map_err(|e| e.to_string())?;
+    drop(f);
+    if !is_valid_wav(&header) {
+        return Err("not a valid WAV file".into());
+    }
+    std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
+    let dst = custom_sound_path(data_dir);
+    let same = dst.exists() && std::fs::canonicalize(src).ok() == std::fs::canonicalize(&dst).ok();
+    if !same {
+        let tmp = data_dir.join("low-battery.wav.tmp");
+        if let Err(e) = std::fs::copy(src, &tmp).and_then(|_| crate::util::replace_file(&tmp, &dst)) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
+    }
+    Ok(src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "low-battery.wav".into()))
+}
+
+/// Removes any imported custom sound so playback falls back to the Windows default sound.
+pub fn reset_low_battery_sound(data_dir: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::remove_file(custom_sound_path(data_dir)) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Resolves the custom `low-battery.wav` or Windows low-battery system sound.
+pub fn low_battery_wav_path(data_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let custom = custom_sound_path(data_dir);
+    if custom.is_file() {
+        return Some(custom);
+    }
+    let windir = std::env::var_os("WINDIR").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+    let system = windir.join("Media").join("Windows Battery Low.wav");
+    system.is_file().then_some(system)
+}
+
+#[link(name = "winmm")]
+unsafe extern "system" {
+    fn PlaySoundW(psz_sound: *const u16, hmod: *mut core::ffi::c_void, fdw_sound: u32) -> i32;
+}
+
+/// Plays the low-battery WAV asynchronously via Win32 `PlaySoundW`.
+pub fn play_low_battery_sound(data_dir: &std::path::Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    const SND_ASYNC: u32 = 0x0001;
+    const SND_NODEFAULT: u32 = 0x0002;
+    const SND_FILENAME: u32 = 0x0002_0000;
+
+    let Some(path) = low_battery_wav_path(data_dir) else { return false };
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    unsafe { PlaySoundW(wide.as_ptr(), std::ptr::null_mut(), SND_FILENAME | SND_ASYNC | SND_NODEFAULT) != 0 }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlaybackError {
     Busy,
@@ -549,5 +653,75 @@ mod tests {
         send.send(Err(PlaybackError::Unmatched)).unwrap();
         repeat.collect_result(pattern);
         assert!(repeat.due(pattern, now));
+    }
+
+    #[test]
+    fn voice_alerts_fire_once_per_stage_with_hysteresis() {
+        let mut alerts = VoiceAlerts::default();
+        let mut dev = DeviceStatus { key: "compx:373b:11d9".into(), connected: true, percent: 50, ..Default::default() };
+        assert_eq!(alerts.observe(&dev), None);
+        dev.percent = 20;
+        assert_eq!(alerts.observe(&dev), Some(20));
+        dev.percent = 19;
+        assert_eq!(alerts.observe(&dev), None);
+        dev.asleep = true;
+        assert_eq!(alerts.observe(&dev), None);
+        dev.asleep = false;
+        dev.connected = false;
+        assert_eq!(alerts.observe(&dev), None);
+        dev.connected = true;
+        dev.percent = 10;
+        assert_eq!(alerts.observe(&dev), Some(10));
+        dev.percent = 9;
+        assert_eq!(alerts.observe(&dev), None);
+        // 15% does not re-arm stage 2; 16% does.
+        dev.percent = 15;
+        assert_eq!(alerts.observe(&dev), None);
+        dev.percent = 10;
+        assert_eq!(alerts.observe(&dev), None);
+        dev.percent = 16;
+        assert_eq!(alerts.observe(&dev), None);
+        dev.percent = 10;
+        assert_eq!(alerts.observe(&dev), Some(10));
+        // 25% does not re-arm stage 1; 26% does.
+        dev.percent = 25;
+        assert_eq!(alerts.observe(&dev), None);
+        dev.percent = 20;
+        assert_eq!(alerts.observe(&dev), None);
+        dev.percent = 26;
+        assert_eq!(alerts.observe(&dev), None);
+        dev.percent = 20;
+        assert_eq!(alerts.observe(&dev), Some(20));
+        // Charging / full / system sensors never trigger voice alerts.
+        dev.charging = true;
+        dev.percent = 5;
+        assert_eq!(alerts.observe(&dev), None);
+        let sys = DeviceStatus { key: "sys:cpu".into(), kind: crate::DeviceKind::Cpu, connected: true, percent: 5, ..Default::default() };
+        assert_eq!(alerts.observe(&sys), None);
+    }
+
+    #[test]
+    fn sound_import_validates_wav_and_resets() {
+        let dir = std::env::temp_dir().join(format!("bh_sound_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert!(is_valid_wav(b"RIFF\x24\x00\x00\x00WAVEfmt "));
+        assert!(!is_valid_wav(b"ID3\x03\x00\x00\x00\x00\x00\x00\x00\x00"));
+        assert!(!is_valid_wav(b"RIFF"));
+
+        let bad = dir.join("bad.mp3");
+        std::fs::write(&bad, b"ID3xxxxxxxxxx").unwrap();
+        assert!(import_low_battery_sound(&bad, &dir).is_err());
+
+        let good = dir.join("alert.wav");
+        std::fs::write(&good, b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00").unwrap();
+        assert_eq!(import_low_battery_sound(&good, &dir).unwrap(), "alert.wav");
+        assert!(custom_sound_path(&dir).is_file());
+        assert_eq!(low_battery_wav_path(&dir), Some(custom_sound_path(&dir)));
+
+        reset_low_battery_sound(&dir).unwrap();
+        assert!(!custom_sound_path(&dir).exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

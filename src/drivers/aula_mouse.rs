@@ -22,6 +22,16 @@ use crate::util::Deadline;
 
 const VID: u16 = 0x320F;
 const PID: u16 = 0x22A0;
+/// The AULA V9Pro+ / X9 receiver: the battery command measured on a V9Pro+ by
+/// myfinder-device-battery (engine/providers/aula_mouse.py), which answers it without the START
+/// frame. Not tried on hardware here.
+const PID_V9PRO: u16 = 0x22BA;
+
+/// Whether the mouse behind `pid` is asked, by its product string.
+fn known(pid: u16, product: &str) -> bool {
+    let product = product.trim();
+    if pid == PID { product == "AULA-8K Dongle" } else { product.to_ascii_uppercase().starts_with("AULA") }
+}
 const REPORT: u8 = 0x04;
 const START: u8 = 0x01;
 const END: u8 = 0x02;
@@ -81,16 +91,18 @@ fn wait(d: &HidDev, cmd: u8, end: &Deadline, link_down: &mut bool) -> Option<Opt
     None
 }
 
-fn read(c: &HidColl) -> Option<Reading> {
+fn read(c: &HidColl, needs_start: bool) -> Option<Reading> {
     let d = HidDev::open(c)?;
     d.flush();
     let mut link_down = false;
     let mut battery = None;
     let mut answered = false;
-    if d.write_timeout(&request(START), 150) && wait(&d, START, &Deadline::in_ms(450), &mut link_down).is_some() {
-        answered = true;
-        if d.write_timeout(&request(BATTERY), 150) {
-            battery = wait(&d, BATTERY, &Deadline::in_ms(350), &mut link_down).flatten().flatten();
+    if d.write_timeout(&request(START), 150) {
+        answered = wait(&d, START, &Deadline::in_ms(450), &mut link_down).is_some();
+        if (answered || !needs_start) && d.write_timeout(&request(BATTERY), 150) {
+            let reply = wait(&d, BATTERY, &Deadline::in_ms(350), &mut link_down);
+            answered |= reply.is_some();
+            battery = reply.flatten().flatten();
         }
     }
     // End even after a missing acknowledgement, to leave no transaction open.
@@ -105,30 +117,38 @@ fn read(c: &HidColl) -> Option<Reading> {
 }
 
 pub fn poll(ctx: &mut PollContext) {
-    if ctx.is_claimed(VID, PID) {
-        return;
+    for pid in [PID, PID_V9PRO] {
+        if ctx.is_claimed(VID, pid) {
+            continue;
+        }
+        let colls = ctx.find(VID, pid, |c| c.iface == 1 && c.page() == 0xFF1C && c.usage() == 0x0092 && c.in_len() == 64 && c.out_len() == 64);
+        let Some(c) = colls.iter().find(|c| known(pid, &hid::product_string(c))) else { continue };
+        let base = DeviceStatus {
+            key: format!("aula_mouse:320f:{pid:04x}"),
+            name: "AULA wireless mouse".into(),
+            kind: DeviceKind::Mouse,
+            via: "2.4 GHz receiver".into(),
+            hw: Some((VID, pid)),
+            grace_sec: 1800,
+            ..Default::default()
+        };
+        let s = match read(c, pid == PID) {
+            Some(Reading::Battery(level, charging)) => DeviceStatus { percent: level, charging, ..base },
+            _ => DeviceStatus { connected: false, ..base },
+        };
+        ctx.add(s, VID, pid);
     }
-    let colls = ctx.find(VID, PID, |c| c.iface == 1 && c.page() == 0xFF1C && c.usage() == 0x0092 && c.in_len() == 64 && c.out_len() == 64);
-    let Some(c) = colls.iter().find(|c| hid::product_string(c).trim() == "AULA-8K Dongle") else { return };
-    let base = DeviceStatus {
-        key: "aula_mouse:320f:22a0".into(),
-        name: "AULA wireless mouse".into(),
-        kind: DeviceKind::Mouse,
-        via: "2.4 GHz receiver".into(),
-        hw: Some((VID, PID)),
-        grace_sec: 1800,
-        ..Default::default()
-    };
-    let s = match read(c) {
-        Some(Reading::Battery(level, charging)) => DeviceStatus { percent: level, charging, ..base },
-        _ => DeviceStatus { connected: false, ..base },
-    };
-    ctx.add(s, VID, PID);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn receivers_by_product_name() {
+        assert!(known(PID, "AULA-8K Dongle") && !known(PID, "AULA X9"));
+        assert!(known(PID_V9PRO, "AULA-V9Pro+") && known(PID_V9PRO, "Aula X9") && !known(PID_V9PRO, "VGN dongle"));
+    }
 
     fn frame(bytes: &[u8]) -> Vec<u8> {
         let mut f = vec![0u8; 64];

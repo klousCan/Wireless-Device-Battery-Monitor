@@ -28,12 +28,49 @@ pub fn parse_status(r: &[u8]) -> Option<i32> {
     ok.then(|| i32::from(r[7] & 0x7F))
 }
 
+/// The K03S on 36F9:C001 (myfinder-device-battery, engine/families/builtin/xiberia_k03s_c001.json,
+/// verified by its owner): request `55 65 01`, reply `55 65 LL ST`, ST = 02 on battery, 04 full.
+/// Other states (off, on power) carry no level.
+const K03S_C001: u16 = 0xC001;
+
+pub fn parse_c001(r: &[u8]) -> Option<(i32, bool)> {
+    if r.len() < 4 || r[..2] != [0x55, 0x65] {
+        return None;
+    }
+    match (r[2], r[3]) {
+        (level @ 1..=100, 0x02) => Some((level.into(), false)),
+        (100, 0x04) => Some((100, true)),
+        _ => None,
+    }
+}
+
+fn poll_c001(ctx: &mut PollContext) {
+    if ctx.is_claimed(VID, K03S_C001) {
+        return;
+    }
+    let colls = ctx.find(VID, K03S_C001, |c| c.page() == 0xFF90 && c.usage() == 0x0001 && c.in_len() >= LEN && c.out_len() >= LEN);
+    let Some((percent, full)) = colls.iter().find_map(|c| HidDev::open(c)?.ask(&[0x55, 0x65, 0x01], 800, parse_c001)) else { return };
+    let s = DeviceStatus {
+        key: "xiberia:c001".into(),
+        name: "XIBERIA K03S".into(),
+        kind: DeviceKind::Headset,
+        via: "2.4 GHz receiver".into(),
+        hw: Some((VID, K03S_C001)),
+        grace_sec: 600,
+        percent,
+        full,
+        ..Default::default()
+    };
+    ctx.add(s, VID, K03S_C001);
+}
+
 fn read(c: &HidColl) -> Option<i32> {
     let d = HidDev::open(c)?;
     d.ask(&[0x55, 0x65, 0x00], REPLY_MS, parse_actions).or_else(|| d.ask(&[0x55, 0x10, 0x01], REPLY_MS, parse_status))
 }
 
 pub fn poll(ctx: &mut PollContext) {
+    poll_c001(ctx);
     for (pid, name) in MODELS {
         if ctx.is_claimed(VID, pid) {
             continue;
@@ -59,6 +96,14 @@ pub fn poll(ctx: &mut PollContext) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn k03s_c001() {
+        assert_eq!(parse_c001(&[0x55, 0x65, 79, 0x02]), Some((79, false)));
+        assert_eq!(parse_c001(&[0x55, 0x65, 100, 0x04]), Some((100, true)));
+        assert_eq!(parse_c001(&[0x55, 0x65, 79, 0x1A]), None); // off
+        assert_eq!(parse_c001(&[0x55, 0x65, 0x01, 0x00]), None); // the request read back
+    }
 
     #[test]
     fn replies() {

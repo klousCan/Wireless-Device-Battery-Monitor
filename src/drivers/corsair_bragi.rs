@@ -39,7 +39,7 @@ use crate::hid::{HidColl, HidDev};
 use crate::util::{Deadline, hex4};
 
 const VID: u16 = 0x1B1C;
-const RECEIVERS: [u16; 7] = [0x0A64, 0x0A62, 0x0A3E, 0x0A3D, 0x0A97, 0x2A08, 0x0A6B];
+const RECEIVERS: [u16; 8] = [0x0A64, 0x0A62, 0x0A3E, 0x0A3D, 0x0A97, 0x2A08, 0x0A6B, 0x0A42];
 const TARGET_RECEIVER: u8 = 0x08;
 const TARGET_HEADSET: u8 = 0x09;
 pub const PROP_BATTERY: u8 = 0x0F;
@@ -126,7 +126,7 @@ pub fn paired_device(product: u16) -> Option<(DeviceKind, &'static str)> {
     Some(match product {
         0x0A69 | 0x0A6A | 0x0A71 => (DeviceKind::Headset, "Corsair HS80 RGB Wireless"),
         0x0A96 => (DeviceKind::Headset, "Corsair HS80 MAX Wireless"),
-        0x0A51 | 0x0A52 | 0x0A3C | 0x0A63 => (DeviceKind::Headset, "Corsair Virtuoso Wireless"),
+        0x0A41 | 0x0A51 | 0x0A52 | 0x0A3C | 0x0A63 => (DeviceKind::Headset, "Corsair Virtuoso Wireless"),
         0x2A07 => (DeviceKind::Headset, "Corsair Void Wireless v2"),
         0x2B22 => (DeviceKind::Mouse, "Corsair Scimitar Elite Wireless SE"),
         0x1BD4 => (DeviceKind::Mouse, "Corsair Scimitar Elite Wireless"),
@@ -181,6 +181,7 @@ fn headset_base(pid: u16) -> DeviceStatus {
         key: format!("corsair-bragi:{}", hex4(pid)),
         name: match pid {
             0x0A64 => "Corsair Virtuoso XT".into(),
+            0x0A42 => "Corsair Virtuoso RGB Wireless".into(),
             0x0A97 => "Corsair HS80 MAX Wireless".into(),
             0x2A08 => "Corsair Void Wireless v2".into(),
             0x0A6B => "Corsair HS80 RGB Wireless".into(),

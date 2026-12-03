@@ -48,6 +48,8 @@ pub enum DeviceKind {
     Cpu,
     Gpu,
     Memory,
+    /// Download and upload speed (sysmon.rs).
+    Network,
 }
 
 impl DeviceKind {
@@ -63,7 +65,7 @@ impl DeviceKind {
             DeviceKind::Microphone => '\u{E720}',
             DeviceKind::Other => '\u{E83F}',
             // Not used: device_icon draws these kinds' names as text instead.
-            DeviceKind::Cpu | DeviceKind::Gpu | DeviceKind::Memory => '\u{E83F}',
+            DeviceKind::Cpu | DeviceKind::Gpu | DeviceKind::Memory | DeviceKind::Network => '\u{E83F}',
         }
     }
 
@@ -85,6 +87,7 @@ impl DeviceKind {
             DeviceKind::Cpu => n_("CPU"),
             DeviceKind::Gpu => n_("GPU"),
             DeviceKind::Memory => n_("RAM"),
+            DeviceKind::Network => n_("Network"),
             DeviceKind::Other => n_("Device"),
         }
     }
@@ -180,6 +183,8 @@ pub struct DeviceStatus {
     /// Level of the spare battery in the device's charging dock; None = no dock, or it is empty.
     pub dock_percent: Option<i32>,
     pub charging: bool,
+    /// A voltage trend suggests charging, without a confirmed power state.
+    pub charging_estimated: bool,
     /// On power and fully charged.
     pub full: bool,
     pub asleep: bool,
@@ -216,6 +221,7 @@ impl Default for DeviceStatus {
             level_text: String::new(),
             dock_percent: None,
             charging: false,
+            charging_estimated: false,
             full: false,
             asleep: false,
             connected: true,
@@ -257,9 +263,9 @@ impl DeviceStatus {
         } else {
             "?".into()
         };
-        if self.is_full() {
+        if self.shows_full() {
             t.push_str(" ✓");
-        } else if self.charging {
+        } else if self.charging || self.is_charging_estimated() {
             t.push_str(" ⚡");
         }
         if self.asleep {
@@ -278,10 +284,23 @@ impl DeviceStatus {
         self.connected && self.charging && !self.is_full()
     }
 
+    pub fn is_charging_estimated(&self) -> bool {
+        self.charging_estimated && self.connected && !self.asleep && !self.charging && !self.full
+    }
+
+    /// Use the same battery indicator for inferred and reported charging.
+    pub fn shows_charging(&self) -> bool {
+        self.is_charging() || (self.is_charging_estimated() && self.percent < 100)
+    }
+
+    pub fn shows_full(&self) -> bool {
+        self.is_full() || (self.is_charging_estimated() && self.percent >= 100)
+    }
+
     /// A system sensor of sysmon.rs (CPU, GPU, RAM): its percent is the load, not a battery
     /// level, so it takes no battery history, warnings or figures.
     pub fn is_system(&self) -> bool {
-        matches!(self.kind, DeviceKind::Cpu | DeviceKind::Gpu | DeviceKind::Memory)
+        matches!(self.kind, DeviceKind::Cpu | DeviceKind::Gpu | DeviceKind::Memory | DeviceKind::Network)
     }
 
     /// Reading text in the default unit.
@@ -312,9 +331,9 @@ impl DeviceStatus {
     pub fn charge_text(&self) -> String {
         let state = if !self.connected {
             n_("disconnected")
-        } else if self.is_full() {
+        } else if self.shows_full() {
             n_("fully charged")
-        } else if self.charging {
+        } else if self.charging || self.is_charging_estimated() {
             n_("charging")
         } else if self.asleep {
             n_("asleep, last known level")
@@ -623,6 +642,8 @@ pub fn poll_hardware(ids: &[(u16, u16)]) -> Vec<DeviceStatus> {
     drivers::areson::poll(&mut ctx);
     drivers::razer_nari::poll(&mut ctx);
     drivers::rog_pelta::poll(&mut ctx);
+    drivers::rog_strix_go::poll(&mut ctx);
+    drivers::bloody::poll(&mut ctx);
     drivers::atk_mercury::poll(&mut ctx);
     drivers::atk_n9v2::poll(&mut ctx);
     drivers::rongyuan::poll(&mut ctx);
@@ -632,6 +653,7 @@ pub fn poll_hardware(ids: &[(u16, u16)]) -> Vec<DeviceStatus> {
     drivers::hyperx_cloud2::poll(&mut ctx);
     drivers::rawm::poll(&mut ctx);
     drivers::rapoo::poll_quick(&mut ctx); // short listen; the full read waits for report 07, and the VT3SE is asked briefly
+    drivers::rapoo_v700::poll_quick(&mut ctx);
     drivers::ninjutso::poll(&mut ctx);
     drivers::jabra::poll(&mut ctx);
     drivers::jbl_quantum800::poll(&mut ctx);
@@ -639,9 +661,11 @@ pub fn poll_hardware(ids: &[(u16, u16)]) -> Vec<DeviceStatus> {
     drivers::nzxt::poll(&mut ctx);
     drivers::keychron_nape::poll(&mut ctx);
     drivers::keychron::poll(&mut ctx);
+    drivers::ikbc::poll(&mut ctx);
     drivers::via_dongle::poll(&mut ctx);
     drivers::hyperx_flight::poll(&mut ctx); // tested on hardware (PR #93); before hyperx_legacy
     drivers::hyperx_legacy::poll(&mut ctx);
+    drivers::hyperx_tio::poll(&mut ctx);
     drivers::xiberia::poll(&mut ctx);
     drivers::drivercore::poll(&mut ctx);
     drivers::flydigi::poll(&mut ctx);
@@ -866,6 +890,8 @@ fn poll_with(colls: Vec<HidColl>) -> Vec<DeviceStatus> {
     drivers::areson::poll(&mut ctx);
     drivers::razer_nari::poll(&mut ctx);
     drivers::rog_pelta::poll(&mut ctx);
+    drivers::rog_strix_go::poll(&mut ctx);
+    drivers::bloody::poll(&mut ctx);
     drivers::atk_mercury::poll(&mut ctx);
     drivers::atk_n9v2::poll(&mut ctx);
     drivers::rongyuan::poll(&mut ctx);
@@ -875,6 +901,7 @@ fn poll_with(colls: Vec<HidColl>) -> Vec<DeviceStatus> {
     drivers::hyperx_cloud2::poll(&mut ctx);
     drivers::rawm::poll(&mut ctx);
     drivers::rapoo::poll(&mut ctx);
+    drivers::rapoo_v700::poll(&mut ctx);
     drivers::ninjutso::poll(&mut ctx);
     drivers::jabra::poll(&mut ctx);
     drivers::jbl_quantum800::poll(&mut ctx);
@@ -882,9 +909,11 @@ fn poll_with(colls: Vec<HidColl>) -> Vec<DeviceStatus> {
     drivers::nzxt::poll(&mut ctx);
     drivers::keychron_nape::poll(&mut ctx);
     drivers::keychron::poll(&mut ctx);
+    drivers::ikbc::poll(&mut ctx);
     drivers::via_dongle::poll(&mut ctx);
     drivers::hyperx_flight::poll(&mut ctx); // tested on hardware (PR #93); before hyperx_legacy
     drivers::hyperx_legacy::poll(&mut ctx);
+    drivers::hyperx_tio::poll(&mut ctx);
     drivers::xiberia::poll(&mut ctx);
     drivers::drivercore::poll(&mut ctx);
     drivers::flydigi::poll(&mut ctx);

@@ -1,34 +1,37 @@
-//! The system sensors of the CPU / GPU / RAM widget: load, memory in use and temperatures.
+//! The system sensors of the CPU / GPU / RAM widget: load, memory in use, temperatures and the
+//! network speed.
 //!
 //! Everything is read without a kernel driver and without new dependencies:
 //!  * CPU load: `GetSystemTimes` between two reads (kernel time includes idle);
 //!  * RAM: `GlobalMemoryStatusEx` (percentage, total and available bytes);
 //!  * GPU load: the engines' running times from the graphics kernel (D3DKMTQueryStatistics), the
 //!    figures Task Manager shows, for any maker's card.
-//!  * GPU temperature: NVML, from the NVIDIA driver.
+//!  * GPU temperature: the graphics kernel's figure for the card, the one Task Manager shows (NVIDIA
+//!    cards; nvml.dll took some 20 MB of memory with every reading);
+//!  * CPU temperature: from a monitoring tool that is running (cputemp.rs);
+//!  * network speed: the byte counters of the network cards (`GetIfTable2`) between two reads.
 //!
 //! A background thread reads the sensors every INTERVAL_MS and posts them to the taskbar window,
 //! which draws them in a widget of their own: they are never battery devices.
 #![cfg(windows)]
 
-use std::ffi::{CString, c_char, c_void};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Wdk::Graphics::Direct3D::{
-    D3DKMT_ADAPTERADDRESS, D3DKMT_ADAPTERINFO, D3DKMT_CLOSEADAPTER, D3DKMT_ENUMADAPTERS2, D3DKMT_QUERYADAPTERINFO, D3DKMT_QUERYSTATISTICS,
+    D3DKMT_ADAPTER_PERFDATA, D3DKMT_ADAPTERADDRESS, D3DKMT_ADAPTERINFO, D3DKMT_CLOSEADAPTER, D3DKMT_ENUMADAPTERS2, D3DKMT_QUERYADAPTERINFO, D3DKMT_QUERYSTATISTICS,
     D3DKMT_QUERYSTATISTICS_ADAPTER, D3DKMT_QUERYSTATISTICS_NODE, D3DKMT_QUERYSTATISTICS_QUERY_NODE, D3DKMTCloseAdapter, D3DKMTEnumAdapters2,
-    D3DKMTQueryAdapterInfo, D3DKMTQueryStatistics, KMTQAITYPE_ADAPTERADDRESS,
+    D3DKMTQueryAdapterInfo, D3DKMTQueryStatistics, KMTQAITYPE_ADAPTERADDRESS, KMTQAITYPE_ADAPTERPERFDATA, KMTQUERYADAPTERINFOTYPE,
 };
 use windows::Win32::Devices::DeviceAndDriverInstallation::{CM_Get_DevNode_PropertyW, CR_SUCCESS, GUID_DEVCLASS_DISPLAY};
 use windows::Win32::Devices::Properties::{DEVPKEY_Device_Address, DEVPKEY_Device_BusNumber, DEVPKEY_Device_PowerData, DEVPROP_TYPE_BINARY, DEVPROPTYPE};
-use windows::Win32::Foundation::{FILETIME, HMODULE, HWND};
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+use windows::Win32::Foundation::{FILETIME, HWND};
+use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_ROW2, MIB_IF_TABLE2};
+use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows::Win32::System::Power::{CM_POWER_DATA, PowerDeviceD0};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::GetSystemTimes;
-use windows::core::{Owned, s, w};
 
 use crate::device::{DeviceKind, DeviceStatus};
 use crate::drivers::sdi::DevSet;
@@ -44,11 +47,12 @@ pub const INTERVAL_MS: u64 = 2000;
 pub const LOG_LEN: usize = (5 * 60 * 1000 / INTERVAL_MS) as usize;
 /// From this temperature (°C) on, the reading is drawn in the warning colour.
 pub const HOT_C: i32 = 80;
+pub const CPU_TEMPERATURE_LABEL: &str = n_("CPU temperature");
 pub const GPU_TEMPERATURE_LABEL: &str = n_("GPU temperature");
 
 /// The window the readings go to and the message they arrive as (set once at start-up).
 static TARGET: Mutex<Option<(WindowTarget, u32)>> = Mutex::new(None);
-static ENABLED: Mutex<Sources> = Mutex::new(Sources { loads: false, gpu_temp: false });
+static ENABLED: Mutex<Sources> = Mutex::new(Sources { loads: false, cpu_temp: false, gpu_temp: false, net: false });
 static RUNNING: AtomicBool = AtomicBool::new(false);
 
 /// Remembers where the readings go. Call once at start-up.
@@ -67,8 +71,9 @@ pub struct Sensor {
 impl Sensor {
     pub fn default_name(&self) -> String {
         match (self.status.kind, self.status.temp) {
+            (DeviceKind::Cpu, Some(_)) => tr(CPU_TEMPERATURE_LABEL),
             (DeviceKind::Gpu, Some(_)) => tr(GPU_TEMPERATURE_LABEL),
-            (kind, _) => kind.label_en().to_string(),
+            (kind, _) => tr(kind.label_en()),
         }
     }
 }
@@ -76,12 +81,14 @@ impl Sensor {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Sources {
     pub loads: bool,
+    pub cpu_temp: bool,
     pub gpu_temp: bool,
+    pub net: bool,
 }
 
 impl Sources {
     pub fn any(self) -> bool {
-        self.loads || self.gpu_temp
+        self.loads || self.cpu_temp || self.gpu_temp || self.net
     }
 }
 
@@ -105,16 +112,22 @@ fn read_loop(target: WindowTarget, msg: u32) {
     let mut cpu_prev: Option<(u64, u64)> = None;
     let mut gpu = Gpu::default();
     let mut gpu_temp = GpuTemperature::default();
+    // Bytes received and sent by the last read, and when.
+    let mut net_prev: Option<(u64, u64, Instant)> = None;
     // The loads are counted between two reads. Prime them so the first result includes the loads.
     if enabled().loads {
         cpu_load(&mut cpu_prev);
         gpu.sample(false);
+    }
+    if enabled().net {
+        network_speed(&mut net_prev);
     }
     loop {
         std::thread::sleep(Duration::from_millis(INTERVAL_MS));
         let sources = enabled();
         if !sources.any() {
             RUNNING.store(false, Ordering::SeqCst);
+            crate::cpuhelper::want(false, false);
             // Turned on again while we were leaving: whoever claims RUNNING keeps going.
             if enabled().any() && !RUNNING.swap(true, Ordering::SeqCst) {
                 continue;
@@ -149,8 +162,17 @@ fn read_loop(target: WindowTarget, msg: u32) {
             cpu_prev = None;
         }
 
+        let celsius = sources.cpu_temp.then(crate::cputemp::read).flatten();
+        crate::cpuhelper::want(sources.cpu_temp, celsius.is_some());
+        items.extend(temperature_sensor(DeviceKind::Cpu, celsius));
         if track_gpu {
             items.extend(temperature_sensor(DeviceKind::Gpu, gpu_temp.sample(&active)));
+        }
+
+        if !sources.net {
+            net_prev = None;
+        } else if let Some((down, up)) = network_speed(&mut net_prev) {
+            items.push(network_sensor(down, up));
         }
 
         target.post(msg, items);
@@ -164,6 +186,7 @@ fn sensor(key: &str, kind: DeviceKind, percent: i32) -> DeviceStatus {
 /// The separate history key of each temperature source, including when the taskbar combines it with load.
 pub fn temperature_key(kind: DeviceKind) -> Option<&'static str> {
     match kind {
+        DeviceKind::Cpu => Some("sys:cpu-temp"),
         DeviceKind::Gpu => Some("sys:gpu-temp"),
         _ => None,
     }
@@ -210,6 +233,58 @@ fn memory_load() -> Option<(i32, u64, u64)> {
     let mut ms = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
     unsafe { GlobalMemoryStatusEx(&mut ms).ok()? };
     Some((ms.dwMemoryLoad.min(100) as i32, ms.ullTotalPhys.saturating_sub(ms.ullAvailPhys), ms.ullTotalPhys))
+}
+
+// ---- network ----------------------------------------------------------------------------------
+
+/// Bytes received and sent by the machine's network cards since they started. Only real cards that
+/// are up: a VPN or a virtual adapter carries the same bytes once more.
+fn network_bytes() -> Option<(u64, u64)> {
+    let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+    unsafe {
+        if GetIfTable2(&mut table).0 != 0 || table.is_null() {
+            return None;
+        }
+        let rows = std::slice::from_raw_parts((&raw const (*table).Table).cast::<MIB_IF_ROW2>(), (*table).NumEntries as usize);
+        let sum = rows
+            .iter()
+            // Bit 0: a hardware interface; bit 1: a filter on top of one.
+            .filter(|r| r.InterfaceAndOperStatusFlags._bitfield & 0b11 == 1 && r.OperStatus == IfOperStatusUp)
+            .fold((0u64, 0u64), |s, r| (s.0.saturating_add(r.InOctets), s.1.saturating_add(r.OutOctets)));
+        FreeMibTable(table.cast());
+        Some(sum)
+    }
+}
+
+/// Bytes a second down and up since the previous read (None on the first one).
+fn network_speed(prev: &mut Option<(u64, u64, Instant)>) -> Option<(u64, u64)> {
+    let (down, up) = network_bytes()?;
+    let now = Instant::now();
+    let before = prev.replace((down, up, now))?;
+    let secs = now.duration_since(before.2).as_secs_f64();
+    // A card that went away takes its count with it: that read is 0, not a huge number.
+    let rate = |new: u64, old: u64| (new.saturating_sub(old) as f64 / secs).round() as u64;
+    (secs > 0.0).then(|| (rate(down, before.0), rate(up, before.1)))
+}
+
+/// "0 KB/s", "950 KB/s", "1.2 MB/s", "112 MB/s".
+pub fn speed_text(bytes: u64) -> String {
+    let (kb, mb) = (bytes as f64 / 1024.0, bytes as f64 / (1024.0 * 1024.0));
+    if kb < 999.5 {
+        format!("{kb:.0} KB/s")
+    } else if mb < 99.95 {
+        format!("{} MB/s", crate::i18n::decimal(mb, 1))
+    } else {
+        format!("{mb:.0} MB/s")
+    }
+}
+
+/// Between the two speeds of the network sensor's reading.
+pub const SPEED_GAP: &str = "  ";
+
+fn network_sensor(down: u64, up: u64) -> Sensor {
+    let level_text = format!("\u{2193} {}{SPEED_GAP}\u{2191} {}", speed_text(down), speed_text(up));
+    Sensor { status: DeviceStatus { level_text, ..sensor("net", DeviceKind::Network, -1) }, memory: None }
 }
 
 // ---- graphics processors -----------------------------------------------------------------------
@@ -273,6 +348,12 @@ fn busiest(before: &EngineTimes, after: &EngineTimes, elapsed: Duration, mut on_
         .max()
 }
 
+/// Asks the graphics kernel about the opened adapter; `answer` is the structure `kind` fills.
+fn query_adapter<T>(adapter: u32, kind: KMTQUERYADAPTERINFOTYPE, answer: &mut T) -> bool {
+    let mut ask = D3DKMT_QUERYADAPTERINFO { hAdapter: adapter, Type: kind, pPrivateDriverData: std::ptr::from_mut(answer).cast(), PrivateDriverDataSize: size_of::<T>() as u32 };
+    unsafe { D3DKMTQueryAdapterInfo(&mut ask) }.is_ok()
+}
+
 /// The running times now. An engine that had never run in `before` is not asked: it stays at 0.
 fn engine_times(before: Option<&EngineTimes>) -> (EngineTimes, CardAddresses) {
     let mut out = Vec::new();
@@ -285,13 +366,7 @@ fn engine_times(before: Option<&EngineTimes>) -> (EngineTimes, CardAddresses) {
     // One card can be listed several times (virtual displays): its engines are asked once.
     for a in adapters.iter().take(list.NumAdapters as usize) {
         let mut address = D3DKMT_ADAPTERADDRESS::default();
-        let mut ask = D3DKMT_QUERYADAPTERINFO {
-            hAdapter: a.hAdapter,
-            Type: KMTQAITYPE_ADAPTERADDRESS,
-            pPrivateDriverData: (&raw mut address).cast(),
-            PrivateDriverDataSize: size_of::<D3DKMT_ADAPTERADDRESS>() as u32,
-        };
-        let placed = unsafe { D3DKMTQueryAdapterInfo(&mut ask) }.is_ok();
+        let placed = query_adapter(a.hAdapter, KMTQAITYPE_ADAPTERADDRESS, &mut address);
         // The handle the enumeration opened is closed at once: only the id is needed from here on.
         let _ = unsafe { D3DKMTCloseAdapter(&D3DKMT_CLOSEADAPTER { hAdapter: a.hAdapter }) };
         let id = (a.AdapterLuid.HighPart as u64) << 32 | u64::from(a.AdapterLuid.LowPart);
@@ -322,13 +397,12 @@ fn engine_times(before: Option<&EngineTimes>) -> (EngineTimes, CardAddresses) {
     (out, cards)
 }
 
-// ---- NVIDIA driver -----------------------------------------------------------------------------
+// ---- NVIDIA cards ------------------------------------------------------------------------------
 
 #[derive(Default)]
 struct GpuTemperature {
     cards: Vec<(u32, PciAddress)>,
     until_scan: u32,
-    nvml: Option<Option<NvmlTemperature>>,
 }
 
 impl GpuTemperature {
@@ -345,8 +419,7 @@ impl GpuTemperature {
     }
 
     fn sample(&mut self, active: &[PciAddress]) -> Option<i32> {
-        let targets = nvidia_targets(&self.cards, active, nvidia_awake)?;
-        self.nvml.get_or_insert_with(NvmlTemperature::open).as_ref()?.sample(targets)
+        kernel_temperature(nvidia_targets(&self.cards, active, nvidia_awake)?)
     }
 }
 
@@ -390,54 +463,31 @@ fn nvidia_targets<'a>(
     Some(targets)
 }
 
-struct NvmlTemperature {
-    _library: Owned<HMODULE>,
-    init: unsafe extern "C" fn() -> u32,
-    shutdown: unsafe extern "C" fn() -> u32,
-    handle: unsafe extern "C" fn(*const c_char, *mut *mut c_void) -> u32,
-    temperature: unsafe extern "C" fn(*mut c_void, u32, *mut u32) -> u32,
+/// The hottest of the `targets` in whole °C, as the graphics kernel reports it.
+fn kernel_temperature(targets: impl Iterator<Item = (u32, PciAddress)>) -> Option<i32> {
+    let wanted: Vec<PciAddress> = targets.filter(|&(node, _)| nvidia_awake(node)).map(|(_, pci)| pci).collect();
+    let mut adapters = [D3DKMT_ADAPTERINFO::default(); 16];
+    let mut list = D3DKMT_ENUMADAPTERS2 { NumAdapters: adapters.len() as u32, pAdapters: adapters.as_mut_ptr() };
+    if unsafe { D3DKMTEnumAdapters2(&mut list) }.is_err() {
+        return None;
+    }
+    let mut hottest = None;
+    for a in adapters.iter().take(list.NumAdapters as usize) {
+        let mut address = D3DKMT_ADAPTERADDRESS::default();
+        if query_adapter(a.hAdapter, KMTQAITYPE_ADAPTERADDRESS, &mut address) && wanted.contains(&(address.BusNumber, address.DeviceNumber, address.FunctionNumber)) {
+            let mut data = D3DKMT_ADAPTER_PERFDATA::default();
+            if query_adapter(a.hAdapter, KMTQAITYPE_ADAPTERPERFDATA, &mut data) {
+                hottest = hottest.max(deci_celsius(data.Temperature));
+            }
+        }
+        let _ = unsafe { D3DKMTCloseAdapter(&D3DKMT_CLOSEADAPTER { hAdapter: a.hAdapter }) };
+    }
+    hottest
 }
 
-impl NvmlTemperature {
-    fn open() -> Option<Self> {
-        // Load only the NVIDIA driver's system library and release it when the reading is off.
-        unsafe {
-            let library = Owned::new(LoadLibraryExW(w!("nvml.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?);
-            let symbol = |name| GetProcAddress(*library, name);
-            let init = std::mem::transmute(symbol(s!("nvmlInit_v2"))?);
-            let shutdown = std::mem::transmute(symbol(s!("nvmlShutdown"))?);
-            let handle = std::mem::transmute(symbol(s!("nvmlDeviceGetHandleByPciBusId_v2"))?);
-            let temperature = std::mem::transmute(symbol(s!("nvmlDeviceGetTemperature"))?);
-            Some(Self { _library: library, init, shutdown, handle, temperature })
-        }
-    }
-
-    fn sample(&self, targets: impl Iterator<Item = (u32, PciAddress)>) -> Option<i32> {
-        const NVML_TEMPERATURE_GPU: u32 = 0;
-        unsafe {
-            // v2 initializes lazily. The PCI lookup attaches only after the power and work checks.
-            if (self.init)() != 0 {
-                return None;
-            }
-            let result = targets
-                .filter_map(|(node, (bus, slot, function))| {
-                    if !nvidia_awake(node) {
-                        return None;
-                    }
-                    let pci = CString::new(format!("{bus:02x}:{slot:02x}.{function:x}")).ok()?;
-                    let mut device = std::ptr::null_mut();
-                    let mut celsius = 0;
-                    if (self.handle)(pci.as_ptr(), &mut device) != 0 || device.is_null() || (self.temperature)(device, NVML_TEMPERATURE_GPU, &mut celsius) != 0 {
-                        return None;
-                    }
-                    i32::try_from(celsius).ok()
-                })
-                .max();
-            // Release the GPU attachment before waiting for the next poll.
-            (self.shutdown)();
-            result
-        }
-    }
+/// Tenths of a degree as whole °C; 0 means the driver gives none.
+fn deci_celsius(value: u32) -> Option<i32> {
+    (10..=1500).contains(&value).then(|| (value as i32 + 5) / 10)
 }
 
 // ---- icons -------------------------------------------------------------------------------------
@@ -459,6 +509,14 @@ fn ink(kind: DeviceKind, thermometer: bool, x: f32, y: f32, line: f32) -> bool {
             || inside(0.66, 0.46, 0.9, 0.46 + line);
     }
     match kind {
+        DeviceKind::Network => {
+            // Two arrows, one down and one up.
+            let head = |cx: f32, tip: f32, up: bool| {
+                let from = if up { y - tip } else { tip - y };
+                (0.0..0.3).contains(&from) && (x - cx).abs() < from * 0.75
+            };
+            inside(0.28 - line / 2.0, 0.08, 0.28 + line / 2.0, 0.7) || head(0.28, 0.94, false) || inside(0.72 - line / 2.0, 0.3, 0.72 + line / 2.0, 0.92) || head(0.72, 0.06, true)
+        }
         DeviceKind::Cpu => {
             let pin = [0.32, 0.5, 0.68].iter().any(|&p: &f32| {
                 let on = |v: f32| (v - p).abs() < line / 2.0;
@@ -500,6 +558,11 @@ pub fn icon(kind: DeviceKind, thermometer: bool, n: i32) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tenths_of_a_degree_round_and_nothing_is_not_a_temperature() {
+        assert_eq!((super::deci_celsius(513), super::deci_celsius(515), super::deci_celsius(0), super::deci_celsius(60000)), (Some(51), Some(52), None, None));
+    }
+
     use super::*;
 
     #[test]
@@ -554,6 +617,16 @@ mod tests {
         let gpu = temperature_sensor(DeviceKind::Gpu, Some(51)).unwrap();
         assert_eq!(gpu.status.key, "sys:gpu-temp");
         assert_eq!(gpu.status.level(), "51 °C");
+    }
+
+    #[test]
+    fn network_speed_is_counted_between_two_reads() {
+        assert_eq!([0, 971_776, 1_258_291, 117_440_512].map(speed_text), ["0 KB/s", "949 KB/s", "1.2 MB/s", "112 MB/s"]);
+        let mut prev = None;
+        assert!(network_speed(&mut prev).is_none() && prev.is_some());
+        prev = Some((u64::MAX, u64::MAX, Instant::now() - Duration::from_secs(1)));
+        assert_eq!(network_speed(&mut prev), Some((0, 0)));
+        assert!(network_sensor(1024, 0).status.is_system());
     }
 
     #[test]

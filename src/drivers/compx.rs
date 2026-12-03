@@ -47,7 +47,7 @@ const fn p(vid: u16, pid: u16, name: &'static str, group: &'static str, cable: b
     Product { vid, pid, name, group, cable }
 }
 
-const PRODUCTS: [Product; 86] = [
+const PRODUCTS: [Product; 91] = [
     p(0x3554, 0xF5BC, "Dark Project ME5 Pro", "darkproject-me5", false),
     // Redragon M916 family (K1NG), also Machenike's L7 Air 4K: receiver and cable, the same 08 04
     // read tested on an M916-ULT by MouseBatteryIndicator
@@ -83,6 +83,8 @@ const PRODUCTS: [Product; 86] = [
     p(0x373B, 0x1279, "ATK A9 Air+", "atk1279", false),
     // Pulsar XS-1 8K Gen.2 receiver and its wired TenZ identity; both use report 8.
     p(0x3710, 0x5406, "Pulsar TenZ", "pulsar-xs1", false),
+    // Pulsar Link 8K dongle: listed for this read by myfinder-device-battery (pulsar.py); not tried here.
+    p(0x3710, 0x5501, "Pulsar wireless mouse", "pulsar-link8k", false),
     // 3710:3415 / interface 1 / FF02:0002 (17-byte reports), verified with the original BatteryHub.
     p(0x3710, 0x3415, "Pulsar TenZ", "pulsar-xs1", true),
     // Attack Shark R11 Ultra: receiver and cable, verified on both by AS-R11Ultra-Battery-Tray (MIT,
@@ -183,6 +185,13 @@ const PRODUCTS: [Product; 86] = [
     p(0x391D, 0x1A30, "VGN Dragonfly F2 Turbo", "vgn-1a30", false),
     p(0x391D, 0x1A31, "VGN Dragonfly F2 Turbo+", "vgn-1a31", false),
     p(0x391D, 0x1A32, "VGN Dragonfly F1 V2 SE+", "vgn-1a32", false),
+    // Not confirmed on this id: the PWNage receiver reports the CompX receivers' collections
+    // (FF02:0002 17/17 plus FF03..FF05), from the device request of its owner.
+    p(0x3662, 0x2012, "PWNage Symm 3", "pwnage-symm3", false),
+    // Not confirmed on these ids either: their owners' reports show the same collections.
+    p(0x3710, 0x5504, "Pulsar wireless mouse", "pulsar-5504", false),
+    p(0x3738, 0x00B0, "ENDORFY LIV Wireless", "liv", false),
+    p(0x379A, 0x3308, "HATOR Quasar 3UL", "quasar3ul", false),
 ];
 
 pub fn checksum(b: &[u8]) -> u8 {

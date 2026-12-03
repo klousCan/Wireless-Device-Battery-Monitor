@@ -71,6 +71,8 @@ pub fn poll(ctx: &mut PollContext) {
             hw: Some((VID, pid)),
             grace_sec: 600,
             percent,
+            // The receiver answers 0 with the microphone switched off (#592).
+            connected: percent > 0,
             ..Default::default()
         });
     }

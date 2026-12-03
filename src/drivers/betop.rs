@@ -21,8 +21,11 @@ use crate::util::Deadline;
 
 const VID: u16 = 0x20BC;
 /// (PID, key, name)
-const MODELS: [(u16, &str, &str); 5] = [
+const MODELS: [(u16, &str, &str); 7] = [
     (0x5130, "betop:5130", "BEITONG KP70"),
+    // myfinder-device-battery (engine/providers/betop.py, from BrimDeck, Apache-2.0); not tried here.
+    (0x5127, "betop:5127", "BEITONG KP40"),
+    (0x5160, "betop:5160", "BEITONG KP70B"),
     (0x5191, "betop:5191", "BEITONG KP20"),
     (0x5159, "betop:5159", "BEITONG KP20D"),
     (0x5173, "betop:5173", "BEITONG KP70C"),

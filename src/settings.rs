@@ -113,6 +113,43 @@ pub fn clean_name(s: &str) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
+/// Words of a device's name that tell nothing apart: makers and what the thing is.
+const PLAIN_WORDS: &[&str] = &[
+    "a4tech", "akko", "anker", "apple", "asus", "attack", "aula", "corsair", "dareu", "edifier", "glorious", "hyperx", "keychron", "lenovo", "logitech", "logi",
+    "marsback", "mchose", "microsoft", "nintendo", "rapoo", "razer", "redragon", "roccat", "samsung", "sony", "steelseries", "turtle", "beach", "xiaomi", "shark",
+    "wireless", "gaming", "mouse", "keyboard", "headset", "headphones", "earbuds", "controller", "gamepad", "speaker", "receiver", "dongle", "bluetooth",
+];
+
+/// Captions telling devices of one kind apart, from their names (in the strip's order): up to 3
+/// letters of the first word that says something, 4 when two would be alike, else a number.
+pub fn captions(names: &[&str]) -> Vec<String> {
+    let words: Vec<Vec<String>> = names
+        .iter()
+        .map(|n| {
+            let all: Vec<String> = n.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_uppercase).collect();
+            let told: Vec<String> = all.iter().filter(|w| !PLAIN_WORDS.contains(&w.to_lowercase().as_str())).cloned().collect();
+            if told.is_empty() { all } else { told }
+        })
+        .collect();
+    // Words every one of them has don't tell them apart.
+    let own: Vec<Vec<String>> = words
+        .iter()
+        .map(|w| {
+            let own: Vec<String> = w.iter().filter(|x| !words.iter().all(|o| o.contains(x))).cloned().collect();
+            if own.is_empty() { w.clone() } else { own }
+        })
+        .collect();
+    let mut out: Vec<String> = own.iter().map(|w| w.first().map(|f| f.chars().take(3).collect()).unwrap_or_default()).collect();
+    let alike = |list: &[String]| -> Vec<usize> { (0..list.len()).filter(|&i| list[i].is_empty() || list.iter().filter(|c| **c == list[i]).count() > 1).collect() };
+    for i in alike(&out) {
+        out[i] = own[i].concat().chars().take(4).collect();
+    }
+    for (n, i) in alike(&out).into_iter().enumerate() {
+        out[i] = (n + 1).to_string();
+    }
+    out
+}
+
 /// Every name chosen with "Rename device": device key -> name.
 pub fn names(settings_key: &str) -> HashMap<String, String> {
     inst::open(HKCU, &sub(settings_key, "Names"), false)
@@ -1284,6 +1321,17 @@ fn hs(s: &str) -> windows::core::HSTRING {
 mod tests {
     use super::*;
     use crate::device::Buds;
+
+    #[test]
+    fn captions_tell_devices_of_one_kind_apart() {
+        use super::captions;
+        assert_eq!(captions(&["Logitech MX Master 3", "Razer DeathAdder V2"]), ["MX", "DEA"]);
+        assert_eq!(captions(&["Razer Viper V2", "Razer Viper V3"]), ["V2", "V3"]);
+        assert_eq!(captions(&["Viper", "Vipra Max"]), ["VIPE", "VIPR"]);
+        assert_eq!(captions(&["Basilisk", "Basic"]), ["1", "2"]);
+        assert_eq!(captions(&["Logitech G Pro", "Logitech G Pro"]), ["1", "2"]);
+        assert_eq!(captions(&["Mouse", ""]), ["MOU", "1"]);
+    }
 
     #[test]
     fn temperature_unit_is_saved_and_defaults_to_celsius() {

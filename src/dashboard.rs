@@ -116,6 +116,7 @@ pub fn encode_status(s: &DeviceStatus, reported: &str) -> String {
         hw,
         buds,
         s.dock_percent.map(|p| p.to_string()).unwrap_or_default(),
+        (s.is_charging_estimated() as u8).to_string(),
     ]
     .join(&SEP.to_string())
 }
@@ -153,6 +154,7 @@ pub fn decode_status(line: &str) -> Option<(DeviceStatus, String)> {
         detail: f[6].into(),
         level_text: f[7].into(),
         charging: f[8] == "1",
+        charging_estimated: f.get(16) == Some(&"1"),
         full: f[9] == "1",
         asleep: f[10] == "1",
         connected: f[11] == "1",
@@ -752,7 +754,7 @@ impl Dash {
         b.circle(cx, cy, r - ring_t - self.px(3.0) as f32, gui::mix(t.card, t.accent, 0.18), 1.0);
         b.arc(cx, cy, r - ring_t / 2.0, ring_t, 1.0, t.track, 1.0);
         if d.connected && d.percent > 0 {
-            b.arc(cx, cy, r - ring_t / 2.0, ring_t, d.percent.min(100) as f32 / 100.0, level_colour(d.percent, d.charging), 1.0);
+            b.arc(cx, cy, r - ring_t / 2.0, ring_t, d.percent.min(100) as f32 / 100.0, level_colour(d.percent, d.charging || d.is_charging_estimated()), 1.0);
         }
         if d.kind == DeviceKind::Earbuds {
             let (l, rr) = d.buds.map(|bb| (bb.left >= 0, bb.right >= 0)).unwrap_or((true, true));
@@ -796,7 +798,7 @@ impl Dash {
         let bar_y = chip_y + self.px(32.0);
         let bars: Vec<(String, i32, bool)> = match d.buds.filter(|_| d.connected) {
             Some(bb) => vec![(tr("L"), bb.left, bb.left_charging), (tr("R"), bb.right, bb.right_charging)],
-            None => vec![(String::new(), if d.connected { d.percent } else { -1 }, d.charging)],
+            None => vec![(String::new(), if d.connected { d.percent } else { -1 }, d.charging || d.is_charging_estimated())],
         };
         let bf = self.fonts.get(self.px(11.0), 600, Face::Text);
         for (i, (label, percent, charging)) in bars.iter().enumerate() {
@@ -1493,9 +1495,9 @@ fn state_label_en(d: &DeviceStatus, t: &Theme) -> (&'static str, COLORREF) {
         (n_("Disconnected"), t.faint)
     } else if d.asleep {
         (n_("Asleep"), t.faint)
-    } else if d.is_full() {
+    } else if d.shows_full() {
         (n_("Fully charged"), t.green)
-    } else if d.charging {
+    } else if d.charging || d.is_charging_estimated() {
         (n_("Charging"), t.blue)
     } else {
         (n_("On battery"), t.dim)
@@ -1991,6 +1993,22 @@ mod tests {
         assert_eq!((d.key, d.name, d.kind, d.percent, d.charging, d.hw, d.millivolts), (s.key, s.name, s.kind, 42, true, s.hw, 3900));
         assert!(decode_status("").is_none());
         assert!(decode_status("a\u{1F}b").is_none());
+    }
+
+    #[test]
+    fn charge_estimate_round_trips_as_a_separate_optional_field() {
+        let s = DeviceStatus { key: "g435:0acb".into(), percent: 100, charging_estimated: true, ..Default::default() };
+        let line = encode_status(&s, "");
+        let d = decode_status(&line).unwrap().0;
+        assert!(d.is_charging_estimated());
+        assert!(!d.is_charging());
+        assert!(!d.is_full());
+        assert!(d.shows_full());
+
+        let (old, _) = line.rsplit_once(SEP).unwrap();
+        assert!(!decode_status(old).unwrap().0.is_charging_estimated());
+        let asleep = DeviceStatus { asleep: true, ..s };
+        assert!(!decode_status(&encode_status(&asleep, "")).unwrap().0.is_charging_estimated());
     }
 
     #[test]

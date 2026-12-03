@@ -108,6 +108,63 @@ fn read(c: &HidColl, seq: u16, vgn: bool) -> Option<(i32, bool)> {
     None
 }
 
+/// Edifier HECATE G3M Pro mouse (receiver 706E, cable 706B): command 1A 06 with its checksum 0020
+/// where the keyboards carry a sequence number, so the frame is the VGN request with "sequence" 0020.
+/// Documented and tried on the mouse by FallnAnge1/wireless-battery-panel (docs/protocols.md) and
+/// BlueEve04/G3M-PRO-Controller (#508); implemented here from those facts. Status 2 = charging, 1 =
+/// charging only on the cable. Not tried on hardware here.
+const G3M: [(u16, bool); 2] = [(0x706B, true), (0x706E, false)];
+const G3M_SUM: u16 = 0x0020;
+
+/// (level, charging) as the G3M Pro's state byte means it on each link.
+fn g3m_state(level: i32, state: u8, cable: bool) -> (i32, bool) {
+    (level, state == 2 || state == 1 && cable && level < 100)
+}
+
+fn g3m_read(c: &HidColl, cable: bool) -> Option<(i32, bool)> {
+    let d = HidDev::open(c)?;
+    d.flush();
+    let mut ask = [0u8; 64];
+    ask[..32].copy_from_slice(&request(G3M_SUM, true));
+    if !d.write(&ask) {
+        return None;
+    }
+    let end = Deadline::in_ms(REPLY_MS);
+    while !end.passed() {
+        let r = d.read(end.left_ms())?;
+        if let Some(Some((level, _))) = parse(&r, G3M_SUM) {
+            return Some(g3m_state(level, r[9], cable));
+        }
+    }
+    None
+}
+
+fn poll_g3m(ctx: &mut PollContext) {
+    for (pid, cable) in G3M {
+        if ctx.is_claimed(VID, pid) {
+            continue;
+        }
+        let colls = ctx.find(VID, pid, |c| c.page() == 0xFF1C && c.usage() == 0x0092 && c.out_len() == 64 && c.in_len() == 64);
+        if ctx.out.iter().any(|o| o.key == "g3mpro") {
+            ctx.claim(VID, pid); // already read over the cable
+            continue;
+        }
+        let Some((percent, charging)) = colls.iter().find_map(|c| g3m_read(c, cable)) else { continue };
+        let s = DeviceStatus {
+            key: "g3mpro".into(),
+            name: "Edifier HECATE G3M Pro".into(),
+            kind: DeviceKind::Mouse,
+            via: if cable { "USB cable" } else { "2.4 GHz receiver" }.into(),
+            hw: Some((VID, pid)),
+            grace_sec: 1800,
+            percent,
+            charging,
+            ..Default::default()
+        };
+        ctx.add(s, VID, pid);
+    }
+}
+
 /// ENDORFY Celeris 1800 on its 2.4 GHz receiver (#445): the same request on its own ids, as the
 /// original C++ BatteryHub reads it (GPL-3.0, src/drivers/endorfy.cpp). Not confirmed here.
 const CELERIS: (u16, u16) = (0x3738, 0x00BB);
@@ -119,6 +176,7 @@ const OTHERS: [(u16, u16, &str, DeviceKind, u8); 2] =
     [(0x320F, 0x50C3, "AJAZZ AK992", DeviceKind::Keyboard, 0x00), (0x320F, 0x226F, "Redragon wireless mouse", DeviceKind::Mouse, 0x02)];
 
 fn poll_others(ctx: &mut PollContext) {
+    poll_g3m(ctx);
     static SEQ: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(1);
     for (vid, pid, name, kind, variant) in OTHERS {
         if ctx.is_claimed(vid, pid) {
@@ -232,6 +290,17 @@ pub fn poll(ctx: &mut PollContext) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn g3m_pro_frames() {
+        assert_eq!(request(G3M_SUM, true)[..5], [0x04, 0x20, 0x00, 0x1A, 0x06]);
+        let reply = [0x04, 0x20, 0x00, 0x1A, 0x06, 0, 0, 0, 77, 1, 0];
+        assert_eq!(parse(&reply, G3M_SUM), Some(Some((77, true))));
+        assert_eq!(g3m_state(77, 1, false), (77, false)); // over the receiver 1 is not charging
+        assert_eq!(g3m_state(77, 1, true), (77, true));
+        assert_eq!(g3m_state(100, 1, true), (100, false));
+        assert_eq!(g3m_state(40, 2, false), (40, true));
+    }
 
     #[test]
     fn models() {

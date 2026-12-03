@@ -23,12 +23,16 @@ const VID: u16 = 0x3537;
 const CABLE: u16 = 0x10C5;
 const RECEIVER: u16 = 0x10C6;
 const STATUS_PAD: u16 = 0x1098;
+/// The Cyclone 2 on its cable or dock; the idle G7 dongle shares the id, so the product name must
+/// say Cyclone (HaloBattery, providers/gamesir.py, its issue #221).
+const CYCLONE_CHARGING: u16 = 0x0575;
 
 /// (product, on its cable, name, command byte after 0F) of the pads that send report 12.
-const PADS: [(u16, bool, &str, u8); 15] = [
+const PADS: [(u16, bool, &str, u8); 16] = [
     (CABLE, true, "GameSir G7 Pro 8K", 0xF2),
     (RECEIVER, false, "GameSir G7 Pro 8K", 0xF2),
     (0x100B, false, "GameSir Cyclone 2", 0x03),
+    (CYCLONE_CHARGING, true, "GameSir Cyclone 2", 0x03),
     (0x10B7, true, "GameSir G7 Pro", 0x0B),
     (0x10B9, false, "GameSir G7 Pro", 0x0B),
     (0x10C7, true, "GameSir G7 Pro", 0x0B),

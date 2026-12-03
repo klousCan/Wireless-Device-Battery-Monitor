@@ -77,9 +77,9 @@ pub fn band_color(b: crate::settings::LevelBand, light: bool) -> COLORREF {
 
 /// Bolt colour for a device on power, None when it runs on battery.
 pub fn bolt_color(s: &DeviceStatus, light: bool) -> Option<COLORREF> {
-    if s.is_full() {
+    if s.shows_full() {
         Some(full_color(light))
-    } else if s.is_charging() {
+    } else if s.shows_charging() {
         Some(charging_color(light))
     } else {
         None
@@ -365,6 +365,10 @@ mod tests {
             assert_eq!(bolt_color(&dev(100, true, true), light), Some(full_color(light)));
             assert_eq!(bolt_color(&dev(-1, false, true), light), Some(full_color(light)));
             assert_eq!(bolt_color(&dev(80, false, false), light), None);
+            let estimated = DeviceStatus { charging_estimated: true, ..dev(80, false, false) };
+            assert_eq!(bolt_color(&estimated, light), Some(charging_color(light)));
+            assert_eq!(bolt_color(&DeviceStatus { percent: 100, ..estimated.clone() }, light), Some(full_color(light)));
+            assert_eq!(bolt_color(&DeviceStatus { asleep: true, ..estimated }, light), None);
         }
     }
 

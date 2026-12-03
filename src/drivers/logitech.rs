@@ -27,6 +27,7 @@
 //!     key `logi:unit:<serial>` while it sleeps or when reading its unit id fails (issue #586;
 //!     checked on a G515 LS TKL and a G309 on C547 receivers). Bolt keeps it in 0x50 + n.
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
+use crate::drivers::sdi::container_of_interface;
 use crate::hid::{self, HidColl, HidDev};
 use crate::util::{Deadline, guess_kind, hex4, interpolate};
 use std::collections::HashMap;
@@ -476,6 +477,22 @@ fn remembered_unit(id: &UnitSlot) -> Option<String> {
     UNIT_IDS.lock().ok()?.as_ref()?.get(id).cloned()
 }
 
+/// Key and name of the devices read over their own Bluetooth link, by Windows container id.
+static BT_ALIASES: std::sync::Mutex<Option<HashMap<String, (String, String)>>> = std::sync::Mutex::new(None);
+
+/// A Bluetooth Logitech device that misses a read is still the same device: Windows' own level is
+/// then shown under its key, not as a second entry (#1047).
+/// shortcut: known only after the first answered read since the app started.
+pub(crate) fn bluetooth_alias(container: &str) -> Option<(String, String)> {
+    BT_ALIASES.lock().ok()?.as_ref()?.get(container).cloned()
+}
+
+fn remember_bluetooth(container: String, key: &str, name: &str) {
+    if let Ok(mut m) = BT_ALIASES.lock() {
+        m.get_or_insert_with(HashMap::new).insert(container, (key.to_string(), name.to_string()));
+    }
+}
+
 /// Last level read off the charger, per device, for those whose level comes from the voltage.
 static OFF_CHARGER: std::sync::Mutex<Option<HashMap<String, (i32, Option<u64>)>>> = std::sync::Mutex::new(None);
 
@@ -612,6 +629,9 @@ fn poll_device(ctx: &mut PollContext, pid: u16, shorts: &[HidColl], longs: &[Hid
             }
             s.vid = 0x046D;
             s.hw = Some((0x046D, pid));
+            if bluetooth && let Some(container) = container_of_interface(&main.path) {
+                remember_bluetooth(container, &s.key, &s.name);
+            }
             ctx.out.push(s);
             any = true;
         } else if slot.is_some() {
