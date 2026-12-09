@@ -99,11 +99,13 @@ pub fn compute(pts: &[Point], current: Option<(i32, bool)>) -> Stats {
     // settles before it moves), also across times it was off: a discharge only counts from its
     // first change of level after a charge, or those hours would count as hours without any drop.
     let mut settling = false;
+    // Some devices clear the charging bit when their full indicator comes on.
+    let on_power = |p: &Point| p.charging() || p.full();
     let mut i = 0;
     while i < pts.len() {
-        let charging = pts[i].charging();
+        let charging = on_power(&pts[i]);
         let mut j = i + 1;
-        while j < pts.len() && !pts[j].starts() && pts[j].charging() == charging {
+        while j < pts.len() && !pts[j].starts() && on_power(&pts[j]) == charging {
             j += 1;
         }
         // The next reading in the same stretch shows when this state ended: a discharge run ends
@@ -391,6 +393,26 @@ mod tests {
         assert_eq!(st.last_charged, Some(121 * 60));
         // The discharge before it ends at the first reading on power.
         assert_eq!(st.discharges[0].end, 61 * 60);
+    }
+
+    #[test]
+    fn full_without_a_charging_bit_completes_the_same_charge_session() {
+        let readings = |full_flags| [
+            p(0, 80, START | CHARGING),
+            p(10, 90, CHARGING),
+            p(20, 100, full_flags),
+            p(30, 100, full_flags),
+            p(40, 100, 0), // unplugged, still at 100%
+            p(50, 98, 0),
+        ];
+        let stats = compute(&readings(FULL), None);
+        assert_eq!(stats, compute(&readings(CHARGING | FULL), None));
+        assert_eq!(stats.charges, [Session { start: 0, end: 1200, from: 80, to: 100, completed: true }]);
+        assert_eq!(stats.last_charged, Some(1200));
+
+        let mut after_gap = readings(FULL);
+        after_gap[2].flags |= START;
+        assert!(!compute(&after_gap, None).charges[0].completed);
     }
 
     #[test]

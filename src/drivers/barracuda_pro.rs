@@ -1,4 +1,6 @@
-//! Razer Barracuda Pro on its 2.4 GHz receiver (1532:053A).
+//! Razer Barracuda Pro (1532:053A) and Barracuda 2.4 (1532:053C) on their 2.4 GHz receivers. The
+//! same frames for 053C were captured from Synapse and checked on one by
+//! github.com/TarikTopalovic/razer-barracuda-2.4-linux; implemented here from those facts.
 //!
 //! As the original C++ BatteryHub reads it (GPL-3.0, src/drivers/barracuda_pro.cpp, from HaloBattery,
 //! MIT, providers/barracuda.py, tested there on a Barracuda Pro). Vendor collection FF00, 64-byte
@@ -13,7 +15,7 @@ use crate::device::{DeviceKind, DeviceStatus, PollContext};
 use crate::hid::{HidColl, HidDev};
 
 const VID: u16 = 0x1532;
-const PID: u16 = 0x053A;
+const MODELS: [(u16, &str); 2] = [(0x053A, "Razer Barracuda Pro"), (0x053C, "Razer Barracuda 2.4")];
 const BATTERY: u8 = 0x21;
 const CHARGING: u8 = 0x2A;
 const REPLY_MS: u64 = 600;
@@ -51,25 +53,27 @@ fn read(c: &HidColl) -> Option<Option<(i32, bool)>> {
 }
 
 pub fn poll(ctx: &mut PollContext) {
-    if ctx.is_claimed(VID, PID) {
-        return;
+    for (pid, name) in MODELS {
+        if ctx.is_claimed(VID, pid) {
+            continue;
+        }
+        let colls = ctx.find(VID, pid, |c| c.page() == 0xFF00 && c.out_len() >= 64);
+        let Some(found) = colls.first().and_then(read) else { continue };
+        let base = DeviceStatus {
+            key: format!("barracuda:{pid:04x}"),
+            name: name.into(),
+            kind: DeviceKind::Headset,
+            via: "2.4 GHz receiver".into(),
+            hw: Some((VID, pid)),
+            grace_sec: 600,
+            ..Default::default()
+        };
+        let s = match found {
+            Some((percent, charging)) => DeviceStatus { percent, charging, ..base },
+            None => DeviceStatus { connected: false, ..base },
+        };
+        ctx.add(s, VID, pid);
     }
-    let colls = ctx.find(VID, PID, |c| c.page() == 0xFF00 && c.out_len() >= 64);
-    let Some(found) = colls.first().and_then(read) else { return };
-    let base = DeviceStatus {
-        key: "barracuda:053a".into(),
-        name: "Razer Barracuda Pro".into(),
-        kind: DeviceKind::Headset,
-        via: "2.4 GHz receiver".into(),
-        hw: Some((VID, PID)),
-        grace_sec: 600,
-        ..Default::default()
-    };
-    let s = match found {
-        Some((percent, charging)) => DeviceStatus { percent, charging, ..base },
-        None => DeviceStatus { connected: false, ..base },
-    };
-    ctx.add(s, VID, PID);
 }
 
 #[cfg(test)]

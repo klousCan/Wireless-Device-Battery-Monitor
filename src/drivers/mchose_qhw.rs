@@ -13,7 +13,10 @@ use crate::hid::{self, HidColl, HidDev};
 
 const VID: u16 = 0x3837;
 const PID: u16 = 0x1015;
-pub const PRODUCT: &str = "MCHOSE G87 V3 2.4G";
+const PRODUCT: &str = "MCHOSE G87 V3 2.4G";
+/// (product string, name, key). The G98 V3's owner sent this read and got M HUB's level (#996).
+const G87: (&str, &str) = ("MCHOSE G87 V3", "mchose:3837:1015:g87v3");
+const MODELS: [(&str, (&str, &str)); 2] = [(PRODUCT, G87), ("MCHOSE G98 V3 2.4G", ("MCHOSE G98 V3", "mchose:3837:1015:g98v3"))];
 const REPORT_ID: u8 = 0x4D;
 const REPORT_LEN: u16 = 64;
 const BATTERY_COMMAND: [u8; 2] = 0x0904u16.to_le_bytes();
@@ -27,6 +30,11 @@ struct State {
 }
 
 static STATE: Mutex<Option<HashMap<String, State>>> = Mutex::new(None);
+
+/// Whether `product` is a keyboard read here, so the other reader of this receiver leaves it alone.
+pub fn reads(product: &str) -> bool {
+    MODELS.iter().any(|(p, _)| *p == product.trim())
+}
 
 fn battery_header(len: u8, sequence: u8) -> [u8; 8] {
     [REPORT_ID, 1, 3, len, BATTERY_COMMAND[0], BATTERY_COMMAND[1], 0, sequence]
@@ -76,17 +84,20 @@ pub fn poll(ctx: &mut PollContext) {
     }
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = state.get_or_insert_with(HashMap::new);
-    poll_matching(ctx, state, |c| hid::product_string(c).trim() == PRODUCT, query);
+    for (product, model) in MODELS {
+        poll_matching(ctx, state, model, |c| hid::product_string(c).trim() == product, query);
+    }
 }
 
 fn poll_matching(
     ctx: &mut PollContext,
     state: &mut HashMap<String, State>,
+    (name, key): (&'static str, &'static str),
     product_matches: impl Fn(&HidColl) -> bool,
     mut query: impl FnMut(&HidColl, u8) -> Option<(i32, bool)>,
 ) {
     state.retain(|path, _| ctx.colls.iter().any(|c| c.path == *path && (c.vid, c.pid) == (VID, PID) && is_battery_collection(c)));
-    ctx.poll_receivers(VID, PID, "mchose:3837:1015:g87v3",
+    ctx.poll_receivers(VID, PID, key,
         |c| is_battery_collection(c) && product_matches(c),
         |c| {
             let reading = state.entry(c.path.clone()).or_default();
@@ -97,7 +108,7 @@ fn poll_matching(
             }
             let ((percent, charging), measured_at) = reading.last?;
             Some(DeviceStatus {
-                name: "MCHOSE G87 V3".into(),
+                name: name.into(),
                 kind: DeviceKind::Keyboard,
                 via: "2.4 GHz receiver".into(),
                 percent,
@@ -121,12 +132,12 @@ mod tests {
             usage_id: 1, input_len: 64, output_len: 64, ..Default::default() };
         let mut ctx = PollContext { colls: vec![receiver("a"), receiver("b")], ..Default::default() };
         let mut state = HashMap::new();
-        poll_matching(&mut ctx, &mut state, |_| true, |c, _| Some((if c.path == "a" { 30 } else { 70 }, false)));
+        poll_matching(&mut ctx, &mut state, G87, |_| true, |c, _| Some((if c.path == "a" { 30 } else { 70 }, false)));
         assert_eq!(ctx.out.iter().map(|s| s.percent).collect::<Vec<_>>(), [30, 70]);
         assert_ne!(ctx.out[0].key, ctx.out[1].key);
         let key = ctx.out[1].key.clone();
         let mut ctx = PollContext { colls: vec![receiver("b")], ..Default::default() };
-        poll_matching(&mut ctx, &mut state, |_| true, |_, _| panic!("remaining receiver should still be cached"));
+        poll_matching(&mut ctx, &mut state, G87, |_| true, |_, _| panic!("remaining receiver should still be cached"));
         assert_eq!((state.len(), ctx.out[0].key.as_str(), ctx.out[0].percent), (1, key.as_str(), 70));
     }
 

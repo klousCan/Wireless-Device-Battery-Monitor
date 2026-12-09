@@ -28,6 +28,9 @@ use crate::util::Deadline;
 
 const LEN: usize = 17;
 const REPORT: u8 = 0x08;
+const A950GM_RECEIVER: (u16, u16) = (0x260D, 0x1175);
+const EWEADN_S9_CABLE: (u16, u16) = (0x3554, 0xF515);
+const CMD_DEVICE_INFO: u8 = 0x01;
 pub const CMD_STATUS: u8 = 0x03;
 pub const CMD_POWER: u8 = 0x04;
 const REPLY_MS: u64 = 300;
@@ -47,7 +50,7 @@ const fn p(vid: u16, pid: u16, name: &'static str, group: &'static str, cable: b
     Product { vid, pid, name, group, cable }
 }
 
-const PRODUCTS: [Product; 91] = [
+const PRODUCTS: [Product; 101] = [
     p(0x3554, 0xF5BC, "Dark Project ME5 Pro", "darkproject-me5", false),
     // Redragon M916 family (K1NG), also Machenike's L7 Air 4K: receiver and cable, the same 08 04
     // read tested on an M916-ULT by MouseBatteryIndicator
@@ -105,6 +108,7 @@ const PRODUCTS: [Product; 91] = [
     // Scyrox "Turbo 8k" dongle, also under Attack Shark, KSN and EWEADN 8K mice (#223, #526, #546,
     // #598, #662); read on a Scyrox V8S in OpenMouse mouse-protocol (AGPL-3.0, docs/scyrox-v8s-testing.md).
     p(0x3554, 0xF517, "Wireless mouse", "f517", false),
+    p(EWEADN_S9_CABLE.0, EWEADN_S9_CABLE.1, "EWEADN S9Ultra V2", "eweadn-s9ultra-v2-usb", true),
     // The VXE R1 SE+ receiver (#415, #597, #640, #765), verified in OpenMouse mouse-protocol
     // (src/drivers/atk).
     p(0x3554, 0xF58E, "VXE R1 SE+", "r1se", false),
@@ -124,6 +128,12 @@ const PRODUCTS: [Product; 91] = [
     // FF03..FF05). Only the read-only commands 03 and 04 are sent and only a checksummed reply
     // counts; a receiver that does not answer is left out.
     p(0x3554, 0xF53E, "Dark Project Nexus", "f53e", false), // #52, #614
+    p(0x3554, 0xF539, "ARDOR GAMING Alpha", "f539", false),
+    p(0x3554, 0xF567, "AJAZZ AJ199 4K", "f567", false), // #1154, three reporters, same collections
+    // Lofree Hypace (#1169): its owner reads 03 link, 04 level byte 6, charging byte 7, mV bytes 8-9
+    // big-endian on the receiver; the cable shares the group. Not tried on hardware here.
+    p(0x3554, 0xFB16, "Lofree Hypace", "lofree-hypace", false),
+    p(0x3554, 0xFB14, "Lofree Hypace", "lofree-hypace", true),
     p(0x3554, 0xF55D, "Redragon mouse", "f55d", false), // #655, #656
     p(0x3554, 0xFB3F, "IO Aurora Pro", "fb3f", false), // #626, #673
     p(0x3554, 0xFB50, "VGN DragonFly F1 SE", "fb50", false), // #701
@@ -148,13 +158,15 @@ const PRODUCTS: [Product; 91] = [
     // Not confirmed on these ids either: reported with the CompX receivers' collections.
     p(0x379A, 0x0CF0, "HATOR Quasar 3WL", "quasar3wl", false),
     p(0x260D, 0x1156, "DAREU CM610 MAX", "cm610max", false), // #926
+    p(0x260D, 0x1115, "DAREU A950 PRO", "a950pro", false), // #1027, both queries sent by its owner
     p(0x260D, 0x1261, "DAREU AE6 V2", "ae6v2", false), // #927
     // MpandaMouse 4K (#856): read by the original C++ BatteryHub, as its reporter confirms there.
     p(0x3554, 0xF5AC, "MpandaMouse 4K", "f5ac", false),
     // Read by the original C++ BatteryHub 1.1.1 on these same frames: Lunacy One and the AJ179 V2
     // receiver (its CompX driver asks every 3554 receiver), Zenith Pro on its receiver and cable (src/drivers/zenith.cpp,
     // observed on hardware there) and ENDORFY LIV Plus (src/drivers/endorfy.cpp).
-    p(0x3554, 0xF53C, "Lunacy One", "f53c", false),
+    // Shared id: the Lunacy One and the ARDOR GAMING Impact Pro among others, so no one model is named.
+    p(0x3554, 0xF53C, "Wireless mouse", "f53c", false),
     p(0x3554, 0xF514, "AJAZZ AJ179 V2", "f514", false),
     p(0x260D, 0x1114, "Zenith Pro", "zenith", false),
     p(0x260D, 0x1143, "Zenith Pro", "zenith", true),
@@ -165,6 +177,7 @@ const PRODUCTS: [Product; 91] = [
     p(0x373B, 0x1272, "ATK mouse", "atk1272", false),
     p(0x260D, 0x1196, "DAREU A950 Wing", "a950wing", true),
     p(0x260D, 0x1154, "DAREU A950 Wing", "a950wing", false),
+    p(A950GM_RECEIVER.0, A950GM_RECEIVER.1, "DAREU A950GM", "a950gm", false),
     // The CHERRY XTRFY 1K receiver, captured on these frames for the original (src/drivers/cherry.cpp).
     p(0x046A, 0x0330, "CHERRY XTRFY mouse", "cherry-xtrfy", false),
     // VGN HUB's "da" family receivers, from the original's vgn_table.inc: the same report 8 power read.
@@ -192,6 +205,9 @@ const PRODUCTS: [Product; 91] = [
     p(0x3710, 0x5504, "Pulsar wireless mouse", "pulsar-5504", false),
     p(0x3738, 0x00B0, "ENDORFY LIV Wireless", "liv", false),
     p(0x379A, 0x3308, "HATOR Quasar 3UL", "quasar3ul", false),
+    p(0x3554, 0xF520, "Teevo Terra Pro", "f520", false), // #1144, same collections; unconfirmed
+    p(0x3554, 0xF548, "GravaStar Mercury M1 Pro", "f548", false), // same collections (#509, Discord)
+    p(0x379A, 0x3608, "Stellar wireless mouse", "stellar", false), // same collections (Discord)
 ];
 
 pub fn checksum(b: &[u8]) -> u8 {
@@ -199,9 +215,14 @@ pub fn checksum(b: &[u8]) -> u8 {
 }
 
 pub fn request(cmd: u8) -> [u8; LEN] {
+    request_with_selector(cmd, 0)
+}
+
+fn request_with_selector(cmd: u8, selector: u8) -> [u8; LEN] {
     let mut r = [0u8; LEN];
     r[0] = REPORT;
     r[1] = cmd;
+    r[5] = selector;
     r[LEN - 1] = checksum(&r);
     r
 }
@@ -220,21 +241,26 @@ pub fn parse_power(r: &[u8]) -> Option<(i32, bool, i32)> {
     (valid(r, CMD_POWER) && r[6] <= 100 && r[7] <= 1).then(|| (r[6] as i32, r[7] == 1, ((r[8] as i32) << 8) | r[9] as i32))
 }
 
-fn parse_reply<T>(cmd: u8, r: &[u8], parse: fn(&[u8]) -> Option<T>) -> Option<T> {
-    if r.len() >= LEN && r[..LEN] == request(cmd) {
+// 260D:1175 is shared. DAREU's TM265F_1244 model uses CID 0A, MID 19 and mouse type 00.
+fn parse_a950gm_identity(r: &[u8]) -> Option<bool> {
+    valid(r, CMD_DEVICE_INFO).then(|| r[10..13] == [0x0A, 0x19, 0x00])
+}
+
+fn parse_reply<T>(request: &[u8; LEN], r: &[u8], parse: fn(&[u8]) -> Option<T>) -> Option<T> {
+    if r.starts_with(request) {
         return None;
     }
     parse(r)
 }
 
-fn query<T>(d: &HidDev, cmd: u8, parse: fn(&[u8]) -> Option<T>) -> Option<T> {
+fn query<T>(d: &HidDev, request: &[u8; LEN], parse: fn(&[u8]) -> Option<T>) -> Option<T> {
     d.flush();
-    if !d.write(&request(cmd)) {
+    if !d.write(request) {
         return None;
     }
     let end = Deadline::in_ms(REPLY_MS);
     while !end.passed() {
-        if let Some(v) = d.read(end.left_ms()).and_then(|r| parse_reply(cmd, &r, parse)) {
+        if let Some(v) = d.read(end.left_ms()).and_then(|r| parse_reply(request, &r, parse)) {
             return Some(v);
         }
     }
@@ -249,11 +275,16 @@ enum Reading {
 
 fn read(c: &HidColl) -> Option<Reading> {
     let d = HidDev::open(c)?;
-    let linked = query(&d, CMD_STATUS, parse_status);
+    if (c.vid, c.pid) == A950GM_RECEIVER
+        && (!d.supports_io_report(REPORT) || query(&d, &request_with_selector(CMD_DEVICE_INFO, 8), parse_a950gm_identity) != Some(true))
+    {
+        return None;
+    }
+    let linked = query(&d, &request(CMD_STATUS), parse_status);
     if linked == Some(false) {
         return Some(Reading::Away);
     }
-    match query(&d, CMD_POWER, parse_power) {
+    match query(&d, &request(CMD_POWER), parse_power) {
         Some((level, power, mv)) => Some(Reading::Power(level, power, mv)),
         None => linked.map(|_| Reading::Away),
     }
@@ -311,7 +342,7 @@ fn add_or_merge(ctx: &mut PollContext, mut s: DeviceStatus, prod: &Product, vid:
 }
 
 fn battery_collection(vid: u16, c: &HidColl) -> bool {
-    if vid == 0x3710 || (vid == 0x3554 && c.pid == 0xF5BC) {
+    if vid == 0x3710 || matches!((vid, c.pid), (0x3554, 0xF5BC) | A950GM_RECEIVER | EWEADN_S9_CABLE) {
         c.page() == 0xFF02 && c.usage() == 0x0002 && c.iface == 1 && c.in_len() as usize == LEN && c.out_len() as usize == LEN
     } else if vid == 0x3554 && c.pid == 0xFB40 {
         c.page() == 0xFF02 && c.usage() == 0x0002 && c.in_len() as usize == LEN && c.out_len() as usize == LEN
@@ -320,13 +351,18 @@ fn battery_collection(vid: u16, c: &HidColl) -> bool {
     }
 }
 
+fn product_collection(prod: &Product, c: &HidColl, product_string: impl FnOnce(&HidColl) -> String) -> bool {
+    battery_collection(prod.vid, c)
+        && ((prod.vid, prod.pid) != EWEADN_S9_CABLE || product_string(c).trim().eq_ignore_ascii_case(prod.name))
+}
+
 pub fn poll(ctx: &mut PollContext) {
     for prod in &PRODUCTS {
         let (vid, pid) = (prod.vid, prod.pid);
         if ctx.is_claimed(vid, pid) {
             continue;
         }
-        let mut colls = ctx.find(vid, pid, |c| battery_collection(vid, c));
+        let mut colls = ctx.find(vid, pid, |c| product_collection(prod, c, crate::hid::product_string));
         if colls.is_empty() {
             continue;
         }
@@ -356,9 +392,9 @@ pub fn poll(ctx: &mut PollContext) {
             continue;
         };
         let logical_key = key(prod);
-        // Pulsar's reply byte 7 is authoritative for both USB and radio. Other cable drivers may
+        // Pulsar and the S9Ultra V2 report USB power in byte 7. Other cable drivers may
         // omit that bit, so preserve their established cable-means-powered behavior.
-        let charging = if vid == 0x3710 { power } else { power || prod.cable };
+        let charging = power || (prod.cable && vid != 0x3710 && (vid, pid) != EWEADN_S9_CABLE);
         let level = if level_rises_on_charge(prod) {
             let mut g = ON_BATTERY.lock().unwrap_or_else(|e| e.into_inner());
             let m = g.get_or_insert_with(HashMap::new);
@@ -450,9 +486,31 @@ mod tests {
     }
 
     #[test]
+    fn a950gm_receiver_captured_replies() {
+        let query = request_with_selector(CMD_DEVICE_INFO, 8);
+        assert_eq!(query[..6], [0x08, 0x01, 0, 0, 0, 8]);
+        assert_eq!(query[16], 0x44);
+        assert_eq!(parse_reply(&query, &query, parse_a950gm_identity), None);
+
+        let id = [0x08, 0x01, 0, 0, 0, 8, 0x0A, 0x19, 0, 0, 0x0A, 0x19, 0, 0, 0, 0, 0xFE];
+        assert_eq!(parse_a950gm_identity(&id), Some(true));
+        let mut other = id;
+        other[11] = 0x18;
+        assert_eq!(parse_a950gm_identity(&other), None); // checksum no longer matches
+        other[16] = checksum(&other);
+        assert_eq!(parse_a950gm_identity(&other), Some(false)); // shared receiver, different model
+        assert_eq!(parse_a950gm_identity(&id[..16]), None);
+
+        let power = [0x08, 0x04, 0, 0, 0, 2, 0x19, 0, 0x0E, 0x09, 0, 0, 0, 0, 0, 0, 0x17];
+        assert_eq!(parse_power(&power), Some((25, false, 3593)));
+    }
+
+    #[test]
     fn request_echo_is_not_a_battery_or_link_reply() {
-        assert_eq!(parse_reply(CMD_STATUS, &request(CMD_STATUS), parse_status), None);
-        assert_eq!(parse_reply(CMD_POWER, &request(CMD_POWER), parse_power), None);
+        let status = request(CMD_STATUS);
+        let power = request(CMD_POWER);
+        assert_eq!(parse_reply(&status, &status, parse_status), None);
+        assert_eq!(parse_reply(&power, &power, parse_power), None);
         assert_eq!(parse_power(&frame(&[0x08, 0x04, 0, 0, 0, 2, 0, 0, 0x0D, 0xAC])), Some((0, false, 3500)));
         assert_eq!(parse_status(&frame(&[0x08, 0x03, 0, 0, 0, 1, 0])), Some(false));
     }
@@ -489,6 +547,31 @@ mod tests {
         assert!(PRODUCTS.iter().any(|p| p.pid == 0xF510 && !p.cable));
         assert!(PRODUCTS.iter().any(|p| p.vid == 0x3710 && p.pid == 0x5406 && p.name == "Pulsar TenZ"));
         assert!(PRODUCTS.iter().any(|p| p.vid == 0x3710 && p.pid == 0x3415 && p.cable));
+    }
+
+    #[test]
+    fn eweadn_s9_cable_uses_its_verified_channel_and_own_key() {
+        let cable = PRODUCTS.iter().find(|p| (p.vid, p.pid) == EWEADN_S9_CABLE).unwrap();
+        let receiver = PRODUCTS.iter().find(|p| p.vid == cable.vid && p.pid == 0xF517).unwrap();
+        let coll = HidColl {
+            vid: cable.vid,
+            pid: cable.pid,
+            iface: 1,
+            usage_page: 0xFF02,
+            usage_id: 0x0002,
+            input_len: 17,
+            output_len: 17,
+            ..Default::default()
+        };
+        assert!(product_collection(cable, &coll, |_| "EWEADN S9Ultra V2".into()));
+        assert!(!product_collection(cable, &coll, |_| "EWEADN Z7".into()));
+        assert!(!product_collection(cable, &HidColl { iface: 2, ..coll }, |_| panic!("wrong interface")));
+        assert_eq!(key(receiver), "compx:f517");
+        assert_ne!(key(cable), key(receiver));
+
+        let frame = [0x08, 0x04, 0, 0, 0, 0x02, 0x64, 0x01, 0x10, 0x59, 0, 0, 0, 0, 0, 0, 0x79];
+        let (percent, charging, millivolts) = parse_power(&frame).unwrap();
+        assert_eq!((percent, charging, millivolts), (100, true, 4185));
     }
 
     #[test]

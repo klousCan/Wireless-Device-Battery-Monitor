@@ -59,6 +59,7 @@ enum Work {
     Progress(f32, String),
     Log(Level, String),
     Releases(Result<Vec<Release>, String>),
+    HandedOff,
     Finished(Result<String, String>),
 }
 
@@ -167,11 +168,20 @@ impl Ui {
         std::thread::spawn(move || {
             let log = Log::new(&format!("{} {} - Setup", ed.name, inst::version_label()), Some(sink));
             let progress = |f: f32, t: &str| target.post(WM_WORK, Work::Progress(f, t.to_string()));
-            let r = match &release {
-                Some(r) => setup::install_release(&log, r, &c, &progress).map(|_| trf("BatteryHub {version} is installed.", &[("version", &format!("v{}", r.version))])),
-                None => setup::install(&ed, payload, &log, &st, &c, &progress).map(|_| trf("BatteryHub {version} is installed.", &[("version", &inst::version_label())])),
+            let result = match &release {
+                Some(r) => match setup::install_release(&log, r, &c, &st.dir.join(setup::SETUP_COPY), &progress) {
+                    Ok(setup::ReleaseInstall::HandedOff) => Work::HandedOff,
+                    Ok(setup::ReleaseInstall::Finished) => {
+                        Work::Finished(Ok(trf("BatteryHub {version} is installed.", &[("version", &format!("v{}", r.version))])))
+                    }
+                    Err(e) => Work::Finished(Err(e)),
+                },
+                None => Work::Finished(
+                    setup::install(&ed, payload, &log, &st, &c, &progress)
+                        .map(|_| trf("BatteryHub {version} is installed.", &[("version", &inst::version_label())])),
+                ),
             };
-            target.post(WM_WORK, Work::Finished(r));
+            target.post(WM_WORK, result);
         });
     }
 
@@ -227,6 +237,12 @@ impl Ui {
                 }
             }
             Work::Releases(r) => self.releases = Some(r),
+            Work::HandedOff => {
+                unsafe {
+                    let _ = DestroyWindow(self.hwnd);
+                }
+                return;
+            }
             Work::Finished(r) => {
                 self.busy = false;
                 self.bar.go(1.0, 200.0);
@@ -260,7 +276,10 @@ impl Ui {
             (Page::Home, ID_UNINSTALL) => self.go(Page::Uninstall),
             (Page::Home, ID_VERSIONS) => self.load_releases(),
             (Page::Home, ID_DESKTOP) => self.choices.desktop = !self.choices.desktop,
-            (Page::Home, ID_AUTOSTART) => self.choices.autostart = !self.choices.autostart,
+            (Page::Home, ID_AUTOSTART) => {
+                self.choices.autostart = !self.choices.autostart;
+                self.choices.keep_autostart = false;
+            }
             (Page::Home, ID_LAUNCH) => self.choices.launch = !self.choices.launch,
             (Page::Versions | Page::Uninstall, ID_BACK) => self.go(Page::Home),
             (Page::Versions, id) if id >= ID_RELEASE => {

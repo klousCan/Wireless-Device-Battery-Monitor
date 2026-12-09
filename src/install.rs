@@ -24,6 +24,24 @@ pub const STARTUP_APPROVED_KEY: &str = r"Software\Microsoft\Windows\CurrentVersi
 /// Parent of the settings key (removed when empty).
 pub const ROOT_KEY: &str = r"Software\BatteryHub";
 
+/// Whether Windows will run this copy at sign-in, including Task Manager's disable switch.
+pub fn autostart_enabled(name: &str, exe: &std::path::Path) -> bool {
+    let Some(command) = crate::util::reg_get_string(RUN_KEY, name) else { return false };
+    let approval = crate::util::reg_get_binary(STARTUP_APPROVED_KEY, name);
+    run_entry_enabled(exe, &command, approval.as_deref())
+}
+
+fn run_entry_enabled(exe: &std::path::Path, command: &str, approval: Option<&[u8]>) -> bool {
+    if matches!(approval.and_then(|a| a.first()), Some(3 | 7)) {
+        return false;
+    }
+    let command = command.trim().to_lowercase();
+    let path = exe.to_string_lossy().to_lowercase();
+    // Both setup and the widget quote the executable. Also accept unquoted paths and launch arguments.
+    command.strip_prefix(&format!("\"{path}\"")).or_else(|| command.strip_prefix(&path))
+        .is_some_and(|args| args.is_empty() || args.starts_with(char::is_whitespace))
+}
+
 /// "v1.0" for this build's version "1.0.0".
 pub fn version_label() -> String {
     label_of(VERSION)
@@ -283,7 +301,17 @@ impl Key {
 }
 
 pub fn delete_tree(hive: HKEY, path: &str) -> bool {
-    unsafe { RegDeleteTreeW(hive, &HSTRING::from(path)) == ERROR_SUCCESS }
+    matches!(delete_tree_if_present(hive, path), Ok(true))
+}
+
+/// Returns false when the key was already absent, preserving I/O errors for the uninstaller.
+pub fn delete_tree_if_present(hive: HKEY, path: &str) -> std::io::Result<bool> {
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
+    match unsafe { RegDeleteTreeW(hive, &HSTRING::from(path)) } {
+        ERROR_SUCCESS => Ok(true),
+        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(false),
+        err => Err(std::io::Error::from_raw_os_error(err.0 as i32)),
+    }
 }
 
 // ---- shortcut ----------------------------------------------------------------------------------
@@ -550,26 +578,12 @@ impl Key {
 
 /// Product version from an exe's version resource ("1.0.1" or "1.0.1.1"), if it has one.
 pub fn file_version(path: &std::path::Path) -> Option<String> {
-    use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW};
-    let name = HSTRING::from(path.as_os_str());
-    unsafe {
-        let size = GetFileVersionInfoSizeW(&name, None);
-        if size == 0 {
-            return None;
-        }
-        let mut data = vec![0u8; size as usize];
-        GetFileVersionInfoW(&name, None, size, data.as_mut_ptr().cast()).ok()?;
-        let mut info: *mut core::ffi::c_void = std::ptr::null_mut();
-        let mut len = 0u32;
-        if !VerQueryValueW(data.as_ptr().cast(), windows::core::w!("\\"), &mut info, &mut len).as_bool() || info.is_null() {
-            return None;
-        }
-        let f = &*(info as *const VS_FIXEDFILEINFO);
-        let v = format!("{}.{}.{}.{}", f.dwProductVersionMS >> 16, f.dwProductVersionMS & 0xFFFF, f.dwProductVersionLS >> 16, f.dwProductVersionLS & 0xFFFF);
-        // "1.0.1.0" -> "1.0.1"; a fourth part is kept when set ("1.0.1.1").
-        Some(v.strip_suffix(".0").map(str::to_string).unwrap_or(v))
-    }
+    let [major, minor, patch, build] = file_version::product_version(path)?;
+    Some(if build == 0 { format!("{major}.{minor}.{patch}") } else { format!("{major}.{minor}.{patch}.{build}") })
 }
+
+#[path = "../res/file_version.rs"]
+mod file_version;
 
 #[cfg(test)]
 mod tests {
@@ -585,6 +599,20 @@ mod tests {
 #[cfg(test)]
 mod registry_tests {
     use super::*;
+
+    #[test]
+    fn autostart_uses_the_run_target_and_task_manager_approval() {
+        let exe = std::path::Path::new(r"C:\Apps\BatteryHub Taskbar\BatteryHub.exe");
+        let command = r#""c:\apps\BatteryHub Taskbar\BatteryHub.exe" --quiet"#;
+        assert!(run_entry_enabled(exe, command, None));
+        assert!(run_entry_enabled(exe, command, Some(&[2, 0, 0, 0])));
+        assert!(run_entry_enabled(exe, exe.to_str().unwrap(), Some(&[6, 0, 0, 0])));
+        for state in [3, 7] {
+            assert!(!run_entry_enabled(exe, command, Some(&[state, 0, 0, 0])));
+        }
+        assert!(!run_entry_enabled(exe, r"C:\Apps\BatteryHub Taskbar\BatteryHub.exe.old", None));
+        assert!(!run_entry_enabled(exe, r#"other.exe "c:\apps\BatteryHub Taskbar\BatteryHub.exe""#, None));
+    }
 
     #[test]
     fn create_write_read_delete() {

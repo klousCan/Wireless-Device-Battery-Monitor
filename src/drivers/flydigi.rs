@@ -1,5 +1,5 @@
-//! Flydigi Apex 6 / Apex 6 Pro controllers (37D7:2502) and the Vader 5 Pro (37D7:2401, issue #547),
-//! on their 2.4 GHz dongle or USB cable.
+//! Flydigi Apex 6 / Apex 6 Pro controllers (37D7:2502), the Vader 5 Pro (37D7:2401, issue #547) and
+//! the Direwolf 4 (37D7:2414 / 2601, or 045E:028E in XInput mode), on their 2.4 GHz dongle or USB cable.
 //!
 //! Protocol as documented by SDL (zlib license, src/joystick/hidapi/SDL_hidapi_flydigi.c:
 //! USB_PRODUCT_FLYDIGI_V2_APEX6, GetReply, SendInfoRequest, HandleInfoResponse) and as used for the
@@ -13,6 +13,9 @@
 //!   model id 149 Apex 6, 150 Apex 6 Pro, 152 Apex 6 Pro Phantom Blade Zero
 //!   connection: new architecture 0 = cable, 1 = 2.4 GHz; old 1 = cable, 2 = 2.4 GHz
 //!   model id 130 Vader 5 Pro (HaloBattery, MIT, providers/flydigi.py, after SDL)
+//!   model id 132, 146..148, 151 Direwolf 4, level 0..5 (Octans, engine/family_request.c,
+//!   octans_proto_parse_flydigi_v2); in XInput mode the pad keeps the vendor collection under
+//!   Microsoft's 045E:028E and may answer one byte earlier (model id at [4] when [5] is 0)
 //!   status 0 = on battery, 1 = charging, 2 = full; Apex 6 level 0..10 = tens of percent,
 //!   Vader level 0..5 = steps of 20 percent
 //!
@@ -25,13 +28,16 @@ use crate::util::Deadline;
 const VID: u16 = 0x37D7;
 /// The Apex 5 (2501) takes its commands on output report 03; ids and layout from the original C++
 /// BatteryHub (GPL-3.0, src/drivers/flydigi.cpp, after SDL and HaloBattery #191).
-const PIDS: [u16; 3] = [0x2502, 0x2401, APEX5];
+/// Not tried on hardware here: the Direwolf 4 ids (Octans tests, SDL's gamecontrollerdb).
+const PADS: [(u16, u16); 6] = [(VID, 0x2502), (VID, 0x2401), (VID, APEX5), (VID, 0x2414), (VID, 0x2601), XINPUT];
 const APEX5: u16 = 0x2501;
+/// Microsoft's Xbox 360 id, which Flydigi pads take in XInput mode; only its FFA0 collection is asked.
+const XINPUT: (u16, u16) = (0x045E, 0x028E);
 const CMD_ARCH: u8 = 0x07;
 const CMD_INFO: u8 = 0x01;
 
 pub fn supports(vid: u16, pid: u16) -> bool {
-    vid == VID && PIDS.contains(&pid)
+    PADS.contains(&(vid, pid))
 }
 
 #[derive(Debug, PartialEq)]
@@ -49,6 +55,7 @@ fn model(id: u8) -> Option<(&'static str, i32, i32)> {
         149 => Some(("Flydigi Apex 6", 10, 10)),
         150 | 152 => Some(("Flydigi Apex 6 Pro", 10, 10)),
         130 => Some(("Flydigi Vader 5 Pro", 20, 5)),
+        132 | 146..=148 | 151 => Some(("Flydigi Direwolf 4", 20, 5)),
         128 | 129 | 133..=135 => Some(("Flydigi Apex 5", 20, 5)),
         _ => None,
     }
@@ -77,12 +84,14 @@ pub fn parse_info(r: &[u8], new_arch: bool) -> Option<Reading> {
     if !is_reply(r, CMD_INFO) || r.len() < 12 {
         return None;
     }
-    let (name, step, max) = model(r[5])?;
-    let (status, level) = (r[11] >> 4, (r[11] & 0x0F) as i32);
+    // XInput-mode replies carry the model id one byte earlier.
+    let o = if r[5] == 0 && r[4] != 0 { 4 } else { 5 };
+    let (name, step, max) = model(r[o])?;
+    let (status, level) = (r[o + 6] >> 4, (r[o + 6] & 0x0F) as i32);
     if status > 2 || level > max {
         return None;
     }
-    let wireless = if new_arch { r[6] == 1 } else { r[6] == 2 };
+    let wireless = if new_arch { r[o + 1] == 1 } else { r[o + 1] == 2 };
     Some(Reading { name, percent: if status == 2 { 100 } else { level * step }, charging: status == 1, full: status == 2, wireless })
 }
 
@@ -110,16 +119,17 @@ fn query(c: &HidColl) -> Option<Reading> {
 }
 
 pub fn poll(ctx: &mut PollContext) {
-    for pid in PIDS {
-        poll_one(ctx, pid);
+    for (vid, pid) in PADS {
+        poll_one(ctx, vid, pid);
     }
+    super::flydigi_station::poll(ctx);
 }
 
-fn poll_one(ctx: &mut PollContext, pid: u16) {
-    if ctx.is_claimed(VID, pid) {
+fn poll_one(ctx: &mut PollContext, vid: u16, pid: u16) {
+    if ctx.is_claimed(vid, pid) {
         return;
     }
-    let colls = ctx.find(VID, pid, |c| c.page() == 0xFFA0 && c.usage() == 0x0001 && c.in_len() >= 12 && c.out_len() >= 6);
+    let colls = ctx.find(vid, pid, |c| c.page() == 0xFFA0 && c.usage() <= 0x0001 && c.in_len() >= 12 && c.out_len() >= 6);
     if colls.is_empty() {
         return;
     }
@@ -128,12 +138,13 @@ fn poll_one(ctx: &mut PollContext, pid: u16) {
         name: match pid {
             0x2401 => "Flydigi Vader 5 Pro",
             APEX5 => "Flydigi Apex 5",
-            _ => "Flydigi Apex 6",
+            0x2502 => "Flydigi Apex 6",
+            _ => "Flydigi Direwolf 4",
         }
         .into(),
         kind: DeviceKind::Gamepad,
         via: "2.4 GHz receiver".into(),
-        hw: Some((VID, pid)),
+        hw: Some((vid, pid)),
         grace_sec: 60,
         ..Default::default()
     };
@@ -146,9 +157,11 @@ fn poll_one(ctx: &mut PollContext, pid: u16) {
             full: r.full,
             ..base
         },
+        // Another maker's pad or an unknown Flydigi model under Microsoft's id: left to XInput.
+        None if (vid, pid) == XINPUT => return,
         None => DeviceStatus { connected: false, ..base },
     };
-    ctx.add(s, VID, pid);
+    ctx.add(s, vid, pid);
 }
 
 #[cfg(test)]
@@ -202,6 +215,18 @@ mod tests {
         let mut other = info(149, 1, 0x05);
         other[2] = 0x10;
         assert_eq!(parse_info(&other, true), None);
+    }
+
+    #[test]
+    fn direwolf_4() {
+        // Octans' Direwolf 4 frame on the dongle: model 132, level 4 -> 80 %.
+        let r = parse_info(&info(132, 1, 0x04), true).unwrap();
+        assert_eq!((r.name, r.percent, r.wireless), ("Flydigi Direwolf 4", 80, true));
+        // XInput-mode reply, one byte short: 5A A5 01 10 92 00 .. [10] = level 4.
+        let x = [0x5A, 0xA5, 0x01, 0x10, 146, 0x00, 0x11, 0x22, 0x33, 0x44, 0x04, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(parse_info(&x, true).map(|r| (r.name, r.percent)), Some(("Flydigi Direwolf 4", 80)));
+        assert_eq!(parse_info(&info(151, 0, 0x20), true).map(|r| (r.percent, r.full)), Some((100, true)));
+        assert!(supports(0x045E, 0x028E) && supports(0x37D7, 0x2414) && !supports(0x045E, 0x0B13));
     }
 
     #[test]

@@ -9,6 +9,7 @@
 //! timer runs only while an animation runs, and the hover crosshair redraws just the chart.
 use std::cell::RefCell;
 use std::ffi::c_void;
+use std::path::Path;
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
@@ -19,7 +20,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, Tr
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, w};
 
-use crate::device::{DeviceKind, DeviceStatus};
+use crate::device::{AWAITING_REPORT_LABEL, DeviceKind, DeviceStatus};
 use crate::gui::{self, Buffer, Face, Fonts, Hits, Theme, Tween, rect};
 use crate::history::{self, Point};
 use crate::i18n::{n_, tr, trf};
@@ -61,8 +62,6 @@ const ID_DELETE: u32 = 26;
 const ID_RESET_ICON: u32 = 27;
 /// + device in the device bar.
 const ID_DEVICE: u32 = 100;
-/// Device bar: this many characters of a name, then "...".
-const CHIP_CHARS: usize = 5;
 
 /// The Device information grid, sized to its translated labels and the available client width.
 struct InfoGrid {
@@ -117,6 +116,8 @@ pub fn encode_status(s: &DeviceStatus, reported: &str) -> String {
         buds,
         s.dock_percent.map(|p| p.to_string()).unwrap_or_default(),
         (s.is_charging_estimated() as u8).to_string(),
+        (s.awaiting_report as u8).to_string(),
+        s.measured_at.map(|at| at.to_string()).unwrap_or_default(),
     ]
     .join(&SEP.to_string())
 }
@@ -155,6 +156,8 @@ pub fn decode_status(line: &str) -> Option<(DeviceStatus, String)> {
         level_text: f[7].into(),
         charging: f[8] == "1",
         charging_estimated: f.get(16) == Some(&"1"),
+        awaiting_report: f.get(17) == Some(&"1"),
+        measured_at: f.get(18).and_then(|at| at.parse().ok()),
         full: f[9] == "1",
         asleep: f[10] == "1",
         connected: f[11] == "1",
@@ -183,23 +186,13 @@ pub fn delete_question(name: &str) -> String {
 
 /// Forgets a device: through the taskbar program (it owns the history and the device list), or in
 /// the history file and the settings when it does not run.
-fn delete_device(from: HWND, key: &str) -> bool {
+fn delete_device(from: HWND, key: &str) -> std::io::Result<()> {
     if let Some(main) = taskbar_window() {
-        return request_taskbar(main, from, COPY_DELETE, key.as_bytes()) == Some(COPY_DELETED);
+        return request_history_change(main, from, COPY_DELETE, key);
     }
-    let path = history::History::path(EDITION);
-    match std::fs::read(&path) {
-        Ok(b) => {
-            let mut h = history::History::decode(&b);
-            if h.remove(key) && h.save_to(&path).is_err() {
-                return false;
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return false,
-    }
+    remove_saved_measurements(&history::History::path(EDITION), SETTINGS_KEY, key)?;
     crate::settings::forget_device(SETTINGS_KEY, key);
-    true
+    Ok(())
 }
 
 /// Removes a device's custom icon. The taskbar program owns the setting and its image cache, so
@@ -212,12 +205,6 @@ fn reset_icon(from: HWND, key: &str) {
     if !send_to_taskbar(from, COPY_RESET_ICON, key.as_bytes()) {
         crate::settings::clear_icon_file(SETTINGS_KEY, key);
     }
-}
-
-/// A device bar label: the first characters of the name, then "...".
-pub fn short_name(name: &str) -> String {
-    let chars: Vec<char> = name.trim().chars().collect();
-    if chars.len() <= CHIP_CHARS { chars.iter().collect() } else { format!("{}...", chars[..CHIP_CHARS].iter().collect::<String>().trim_end()) }
 }
 
 fn taskbar_window() -> Option<HWND> {
@@ -238,17 +225,45 @@ fn request_taskbar(main: HWND, from: HWND, kind: usize, data: &[u8]) -> Option<u
 
 /// Deletes a device's measurements: through the taskbar program (it owns the history), or in the
 /// file itself when it does not run.
-fn reset_measurements(from: HWND, key: &str) {
-    if send_to_taskbar(from, COPY_RESET, key.as_bytes()) || taskbar_window().is_some() {
-        return;
+fn reset_measurements(from: HWND, key: &str) -> std::io::Result<()> {
+    if let Some(main) = taskbar_window() {
+        return request_history_change(main, from, COPY_RESET, key);
     }
-    let path = history::History::path(EDITION);
-    if let Ok(b) = std::fs::read(&path) {
-        let mut h = history::History::decode(&b);
-        if h.remove(key) {
-            let _ = h.save_to(&path);
-        }
+    remove_saved_measurements(&history::History::path(EDITION), SETTINGS_KEY, key)
+}
+
+fn request_history_change(main: HWND, from: HWND, kind: usize, key: &str) -> std::io::Result<()> {
+    let acknowledgement = if kind == COPY_DELETE { COPY_DELETED } else { 1 };
+    if request_taskbar(main, from, kind, key.as_bytes()) == Some(acknowledgement) {
+        return Ok(());
     }
+    // The operation may have been refused or the taskbar may have timed out.
+    Err(std::io::Error::from_raw_os_error(windows::Win32::Foundation::ERROR_RETRY.0 as i32))
+}
+
+pub fn show_history_error(from: HWND, error: &std::io::Error) {
+    unsafe {
+        MessageBoxW(
+            Some(from),
+            &HSTRING::from(error.to_string()),
+            &HSTRING::from(tr("Battery history")),
+            MB_OK | MB_ICONWARNING,
+        );
+    }
+}
+
+fn remove_saved_measurements(path: &Path, settings_key: &str, key: &str) -> std::io::Result<()> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let mut h = history::History::decode(&bytes);
+    let connections = crate::settings::connection_keys(&crate::settings::merged_targets(settings_key), key);
+    if h.remove_connections(&connections) {
+        h.save_to(path)?;
+    }
+    Ok(())
 }
 
 /// The user's own icon for a device, decoded at the requested size (#476). The dashboard is a
@@ -298,8 +313,35 @@ pub fn notify_history_changed() {
     }
 }
 
-/// Sends the current statuses (status, reported name) to every open dashboard.
-pub fn send_statuses(from: HWND, list: &[(DeviceStatus, String)]) {
+type StatusSnapshot = (usize, Vec<(DeviceStatus, String)>);
+
+struct StatusDelivery {
+    running: bool,
+    latest: Option<StatusSnapshot>,
+}
+
+static STATUS_DELIVERY: std::sync::Mutex<StatusDelivery> = std::sync::Mutex::new(StatusDelivery { running: false, latest: None });
+
+/// Queues the latest snapshot without waiting for another process's windows.
+pub fn send_statuses(from: HWND, list: Vec<(DeviceStatus, String)>) {
+    let mut delivery = STATUS_DELIVERY.lock().unwrap_or_else(|e| e.into_inner());
+    delivery.latest = Some((from.0 as usize, list));
+    if delivery.running { return; }
+    delivery.running = true;
+    std::thread::spawn(|| loop {
+        let snapshot = {
+            let mut delivery = STATUS_DELIVERY.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(snapshot) = delivery.latest.take() else {
+                delivery.running = false;
+                return;
+            };
+            snapshot
+        };
+        deliver_statuses(snapshot);
+    });
+}
+
+fn deliver_statuses((from, list): StatusSnapshot) {
     let all = dashboards();
     if all.is_empty() {
         return;
@@ -310,7 +352,7 @@ pub fn send_statuses(from: HWND, list: &[(DeviceStatus, String)]) {
     for h in all {
         unsafe {
             // A dashboard that hangs must not stall the taskbar: time out after 200 ms.
-            let _ = SendMessageTimeoutW(h, WM_COPYDATA, WPARAM(from.0 as usize), LPARAM(&cds as *const _ as isize), SMTO_ABORTIFHUNG, 200, None);
+            let _ = SendMessageTimeoutW(h, WM_COPYDATA, WPARAM(from), LPARAM(&cds as *const _ as isize), SMTO_ABORTIFHUNG, 200, None);
         }
     }
 }
@@ -524,7 +566,7 @@ impl Dash {
     }
 
     fn recompute(&mut self) {
-        let current = (self.status.connected && !self.status.asleep).then_some((self.status.percent, self.status.charging && !self.status.is_full()));
+        let current = self.status.has_live_state().then_some((self.status.percent, self.status.charging && !self.status.is_full()));
         self.stats = stats::compute(&self.series, current);
         self.dirty = true;
     }
@@ -631,18 +673,19 @@ impl Dash {
         let fsel = self.fonts.get(self.px(13.0), 600, Face::Text);
         let gf = self.fonts.get(self.px(15.0), 400, Face::Icons);
         let offline_color = if t.dark { crate::ui::rgb(230, 179, 101) } else { t.orange };
-        let mut list = self.devices.clone();
-        if !list.iter().any(|(s, _)| s.key == self.status.key) {
-            list.push((self.status.clone(), self.reported.clone()));
+        let mut list: Vec<_> = self.devices.iter().map(|(s, _)| s).collect();
+        if !list.iter().any(|s| s.key == self.status.key) {
+            list.push(&self.status);
         }
+        let marker_room = self.px(18.0);
+        let name_width = list.iter().map(|s| b.measure(s.name.trim(), fsel).cx).max().unwrap_or(0);
+        let cw = (name_width + self.px(46.0) + marker_room).min(self.px(144.0)).min(w - 2 * pad);
+        let label_room = cw - self.px(40.0) - marker_room;
         // Every device, in as many rows as they need.
         let (mut x, mut y) = (pad, y);
-        for (i, (s, _)) in list.iter().enumerate() {
+        for (i, s) in list.iter().enumerate() {
             let sel = s.key == self.status.key;
-            let offline = !sel && !s.connected;
-            let marker_room = if offline { self.px(18.0) } else { 0 };
-            let label = short_name(&s.name);
-            let cw = (b.measure(&label, fsel).cx + self.px(46.0) + marker_room).min(w - 2 * pad);
+            let offline = !s.connected;
             if x + cw > w - pad && x > pad {
                 x = pad;
                 y += h + self.px(8.0);
@@ -672,14 +715,17 @@ impl Dash {
             } else {
                 b.text(&s.kind.glyph().to_string(), gf, ic, icon_r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             }
-            let c = if !s.connected || s.asleep {
+            let c = if !s.has_live_state() {
                 t.faint
             } else if sel {
                 t.text
             } else {
                 t.dim
             };
-            b.text(&label, if sel { fsel } else { f }, c, rect(x + self.px(34.0), y, cw - self.px(40.0) - marker_room, h), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            let label = s.name.trim();
+            if !label.is_empty() && label_room > 0 {
+                b.text(label, if sel { fsel } else { f }, c, rect(x + self.px(34.0), y, label_room, h), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            }
             if offline {
                 let (cx, cy) = ((x + cw - self.px(14.0)) as f32, y as f32 + h as f32 / 2.0);
                 let r = 4.5 * self.s;
@@ -739,7 +785,9 @@ impl Dash {
         let low = crate::settings::is_low(&d, crate::settings::threshold(SETTINGS_KEY, &d.key));
         let threshold = crate::settings::threshold(SETTINGS_KEY, &d.key);
         let level_colour = |percent: i32, charging: bool| {
-            if charging {
+            if d.awaiting_report {
+                t.faint
+            } else if charging {
                 t.blue
             } else if percent <= threshold {
                 t.red
@@ -778,7 +826,7 @@ impl Dash {
         let big = self.fonts.get(self.px(34.0), 600, Face::Display);
         let level = d.level();
         let lw = b.measure(&level, big).cx;
-        let level_c = if !d.connected {
+        let level_c = if !d.connected || d.awaiting_report {
             t.faint
         } else if low {
             t.red
@@ -789,10 +837,10 @@ impl Dash {
         let (state, state_c) = state_label(&d, &t);
         let small = self.fonts.get(self.px(13.0), 400, Face::Text);
         let sw = b.measure(&state, small).cx;
-        let chip_w = sw + self.px(20.0);
+        let chip_w = (sw + self.px(20.0)).min((right - x - self.px(100.0)).max(self.px(80.0)));
         let chip_y = top + self.px(42.0);
         b.rrect((right - chip_w) as f32, chip_y as f32, chip_w as f32, self.px(22.0) as f32, self.px(11.0) as f32, gui::mix(t.card, state_c, 0.18), 1.0);
-        b.text(&state, small, state_c, rect(right - chip_w, chip_y, chip_w, self.px(22.0)), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        b.text(&state, small, state_c, rect(right - chip_w, chip_y, chip_w, self.px(22.0)), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         // Level bar under the number; earbuds get one per bud, with its side and level.
         let bar_w = self.px(150.0).max(lw);
         let bar_y = chip_y + self.px(32.0);
@@ -820,6 +868,13 @@ impl Dash {
                 let c = if low && label.is_empty() { t.red } else { level_colour(*percent, *charging) };
                 b.rrect(bx as f32, by as f32, fill, self.px(6.0) as f32, self.px(3.0) as f32, c, 1.0);
             }
+        }
+        let measured = d.measured_at.filter(|_| d.awaiting_report);
+        if let Some(at) = measured {
+            let age = fmt_ago(at, history::now_secs());
+            let label = trf("measured {age}", &[("age", &age)]);
+            let room = bar_w.max(chip_w);
+            b.text(&label, small, t.dim, rect(right - room, bar_y + self.px(11.0), room, self.px(18.0)), DT_RIGHT | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
         // Name, then what and how it is connected.
         let name_room = right - bar_w.max(chip_w) - self.px(24.0) - x;
@@ -877,7 +932,7 @@ impl Dash {
             b.text(&label, rf, t.red, dr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             self.hits.add(dr, ID_DELETE);
         }
-        top + self.px(96.0)
+        top + self.px(if measured.is_some() { 110.0 } else { 96.0 })
     }
 
     fn tabs(&mut self, b: &mut Buffer, pad: i32, y: i32, w: i32) -> i32 {
@@ -963,6 +1018,9 @@ impl Dash {
         if !d.connected {
             return (None, tr("The device is not connected."));
         }
+        if d.awaiting_report {
+            return (None, tr(AWAITING_REPORT_LABEL));
+        }
         if d.is_full() {
             return (Some(tr("Full")), tr("On power and fully charged."));
         }
@@ -1023,7 +1081,7 @@ impl Dash {
             (
                 '\u{E945}',
                 tr("Last charged"),
-                if self.status.charging { Some(tr("Now")) } else { st.last_charged.map(|t| fmt_ago(t, now)) },
+                if self.status.charging && !self.status.awaiting_report { Some(tr("Now")) } else { st.last_charged.map(|t| fmt_ago(t, now)) },
                 st.last_charged
                     .map(|t| trf("Charge ended {when}.", &[("when", &fmt_when(t, now))]))
                     .unwrap_or_else(|| tr("No charge recorded in the last 7 days.")),
@@ -1288,7 +1346,7 @@ impl Dash {
         );
     }
 
-    /// Card with a step chart of the level over `span` seconds up to now: green on battery, blue
+    /// Card with a smooth chart of the level over `span` seconds up to now: green on battery, blue
     /// while charging (with a band behind it), nothing where there was no reading.
     #[allow(clippy::too_many_arguments)]
     fn chart_card(&mut self, b: &mut Buffer, r: RECT, title: &str, span: u64, markers: bool, which: u8) {
@@ -1323,11 +1381,11 @@ impl Dash {
         self.hits.add(plot, ID_CHART + self.charts.len() as u32 - 1);
         let (x0, x1, y0, y1) = (plot.left as f32, plot.right as f32, plot.top as f32, plot.bottom as f32);
         let to_x = |tt: u64| x0 + (x1 - x0) * (tt.saturating_sub(from) as f32 / span as f32).clamp(0.0, 1.0);
-        let to_y = |l: u8| y1 - (y1 - y0) * l as f32 / 100.0;
+        let to_y = |l: f64| y1 - (y1 - y0) * l as f32 / 100.0;
         // Grid: 0, 50, 100 % with labels.
         let af = self.fonts.get(self.px(11.0), 400, Face::Text);
         for l in [0u8, 25, 50, 75, 100] {
-            let y = to_y(l).round() as i32;
+            let y = to_y(f64::from(l)).round() as i32;
             let c = if l % 50 == 0 { t.stroke } else { gui::mix(t.card, t.stroke, 0.5) };
             b.fill(plot.left, y, plot.right - plot.left, 1, c);
             if l % 50 == 0 {
@@ -1379,42 +1437,38 @@ impl Dash {
             b.text(&tr("No readings in this period yet."), mf, t.faint, plot, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
         for seg in &segs {
-            // The last reading holds until the next one; the newest one is drawn up to its time.
-            for (i, a) in seg.iter().enumerate() {
-                let end = seg.get(i + 1).map(|n| n.t).unwrap_or(a.t);
-                let (xa, xb) = (to_x(a.t), to_x(end).min(limit));
+            // A smooth curve like the sensor charts'; the newest reading is drawn up to its time.
+            let line = history::curve(seg);
+            for (i, &(a, ya)) in line.iter().enumerate() {
+                let xa = to_x(a.t);
                 if xa > limit {
                     break;
                 }
                 let c = if a.charging() { t.blue } else { t.green };
-                if a.charging() && xb > xa {
-                    b.rrect(xa, y0, xb - xa, y1 - y0, 0.0, c, 0.10);
-                }
-                let ya = to_y(a.level);
-                for col in xa.round() as i32..xb.round() as i32 {
-                    b.column_fade(col, ya, y1, c, 0.22);
-                }
-                b.line(xa, ya, xb.max(xa), ya, lw, c, 1.0);
-                if let Some(n) = seg.get(i + 1)
-                    && to_x(n.t) <= limit
-                {
+                if let Some(&(n, yn)) = line.get(i + 1) {
+                    let (full, ya, yn) = (to_x(n.t), to_y(ya), to_y(yn));
+                    let xb = full.min(limit);
+                    let height = |x: f32| ya + (yn - ya) * ((x - xa) / (full - xa).max(0.001)).clamp(0.0, 1.0);
+                    if a.charging() && xb > xa {
+                        b.rrect(xa, y0, xb - xa, y1 - y0, 0.0, c, 0.10);
+                    }
                     let nc = if n.charging() { t.blue } else { t.green };
-                    b.line(to_x(n.t), ya, to_x(n.t), to_y(n.level), lw, nc, 1.0);
+                    for col in xa.round() as i32..xb.round() as i32 {
+                        b.column_fade(col, height(col as f32 + 0.5), y1, nc, 0.22);
+                    }
+                    b.line(xa, ya, xb.max(xa), height(xb), lw, nc, 1.0);
                 }
                 // Charge start / end markers.
-                if markers {
-                    let prev_chg = i > 0 && seg[i - 1].charging();
-                    if a.charging() != prev_chg && i > 0 {
-                        b.circle(xa, ya, 4.0 * self.s, t.card, 1.0);
-                        b.circle(xa, ya, 3.0 * self.s, t.blue, 1.0);
-                    }
+                if markers && i > 0 && a.charging() != line[i - 1].0.charging() {
+                    b.circle(xa, to_y(ya), 4.0 * self.s, t.card, 1.0);
+                    b.circle(xa, to_y(ya), 3.0 * self.s, t.blue, 1.0);
                 }
             }
-            if let Some(last) = seg.last()
+            if let Some(&(last, y)) = line.last()
                 && to_x(last.t) <= limit
             {
                 let c = if last.charging() { t.blue } else { t.green };
-                b.circle(to_x(last.t), to_y(last.level), 3.5 * self.s, c, 1.0);
+                b.circle(to_x(last.t), to_y(y), 3.5 * self.s, c, 1.0);
             }
         }
     }
@@ -1452,7 +1506,11 @@ impl Dash {
         let ph = plot.bottom - plot.top;
         let (text, dot) = match self.level_at(which, tt) {
             Some(p) => {
-                let y = plot.bottom - (ph as f32 * p.level as f32 / 100.0) as i32;
+                let on_curve = history::segments(self.series_of(which), from, to)
+                    .iter()
+                    .find_map(|seg| history::curve_at(&history::curve(seg), tt))
+                    .unwrap_or(f64::from(p.level));
+                let y = plot.bottom - (ph as f32 * on_curve as f32 / 100.0) as i32;
                 (
                     format!("{}  ·  {}%  ·  {}", fmt_when(tt, history::now_secs()), p.level, if p.charging() { tr("charging") } else { tr("on battery") }),
                     Some((y, p.charging())),
@@ -1495,6 +1553,8 @@ fn state_label_en(d: &DeviceStatus, t: &Theme) -> (&'static str, COLORREF) {
         (n_("Disconnected"), t.faint)
     } else if d.asleep {
         (n_("Asleep"), t.faint)
+    } else if d.awaiting_report {
+        (AWAITING_REPORT_LABEL, t.faint)
     } else if d.shows_full() {
         (n_("Fully charged"), t.green)
     } else if d.charging || d.is_charging_estimated() {
@@ -1617,11 +1677,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                                 MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
                             );
                             if answer == IDYES {
-                                reset_measurements(hwnd, &s.key);
-                                with(|d| {
-                                    d.load_history();
-                                    d.invalidate();
-                                });
+                                if let Err(error) = reset_measurements(hwnd, &s.key) {
+                                    show_history_error(hwnd, &error);
+                                } else {
+                                    with(|d| {
+                                        d.load_history();
+                                        d.invalidate();
+                                    });
+                                }
                             }
                         }
                     }
@@ -1640,7 +1703,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                                 &HSTRING::from(tr("Delete device")),
                                 MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
                             );
-                            if answer == IDYES && delete_device(hwnd, &s.key) {
+                            if answer == IDYES {
+                                if let Err(error) = delete_device(hwnd, &s.key) {
+                                    show_history_error(hwnd, &error);
+                                    return LRESULT(0);
+                                }
                                 // Another device, or close when it was the only one.
                                 let next = with(|d| {
                                     d.devices.retain(|(o, _)| o.key != s.key);
@@ -1849,12 +1916,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn resetting_joined_measurements_on_disk_clears_backups_for_every_connection_and_bud() {
+        let settings_key = format!(r"Software\BatteryHubTest-reset-joined-{}", std::process::id());
+        let path = std::env::temp_dir().join(format!("bh-reset-joined-{}.bin", std::process::id()));
+        let mut h = history::History::default();
+        let keys = ["receiver", "cable", "bluetooth"];
+        let gap = history::gap_limit(1);
+        for (i, key) in keys.iter().enumerate() {
+            for suffix in ["", "#L", "#R"] {
+                h.record(&format!("{key}{suffix}"), 100 + i as u64, 75, false, false, gap);
+            }
+            h.keep_before_join(key);
+        }
+        for member in &keys[1..] {
+            assert!(h.merge_series(member, "receiver", gap));
+            assert!(crate::settings::set_merged(&settings_key, member, "receiver"));
+        }
+        h.record("cable-extra#L", 105, 33, false, false, gap);
+        h.save_to(&path).unwrap();
+        remove_saved_measurements(&path, &settings_key, "receiver").unwrap();
+
+        let mut saved = history::History::decode(&std::fs::read(&path).unwrap());
+        std::fs::remove_file(path).unwrap();
+        assert!(crate::install::delete_tree(crate::install::HKCU, &settings_key));
+        for key in keys {
+            saved.back_to_before_join(key);
+        }
+        assert_eq!(saved.keys().count(), 1);
+        assert_eq!(saved.latest("cable-extra#L").unwrap().level, 33);
+    }
+
+    #[test]
     fn tooltip_is_erased_when_the_pointer_leaves_a_chip_that_expanded_under_it() {
         let (pad, width) = (28, 400);
         let theme = Theme::dark();
         for destination in [Some(POINT { x: width - pad, y: 0 }), None] {
-            let selected = DeviceStatus { key: "selected".into(), name: "Selected mouse".into(), connected: true, ..Default::default() };
-            let other = DeviceStatus { key: "other".into(), name: "Other mouse".into(), connected: true, ..Default::default() };
+            let selected = DeviceStatus { key: "selected".into(), name: "M1".into(), connected: true, ..Default::default() };
+            let other = DeviceStatus { key: "other".into(), name: "Pad".into(), connected: true, ..Default::default() };
             let mut d = Dash::new(HWND::default(), selected, String::new(), theme, 1.0, 0);
             d.devices.push((other, String::new()));
             let mut b = Buffer::new(width, 140).unwrap();
@@ -1865,6 +1963,7 @@ mod tests {
             assert_eq!(d.hover, None);
 
             d.devices[1].0.connected = false;
+            d.devices[1].0.name = "Wireless gamepad".into();
             d.hits.clear();
             b.clear(theme.bg);
             d.device_bar(&mut b, pad, width);
@@ -1880,19 +1979,19 @@ mod tests {
     }
 
     #[test]
-    fn disconnected_chips_reserve_marker_space_and_still_fit_the_device_bar() {
-        let status = |key: &str, connected, asleep| DeviceStatus {
+    fn device_chips_share_width_and_keep_the_offline_marker_when_selected() {
+        let status = |key: &str, name: &str, connected, asleep| DeviceStatus {
             key: key.into(),
-            name: "Mouse device".into(),
+            name: name.into(),
             kind: DeviceKind::Mouse,
             connected,
             asleep,
             ..Default::default()
         };
         for (theme, scale) in [(Theme::dark(), 1.0), (Theme::light(), 1.5)] {
-            let mut d = Dash::new(HWND::default(), status("selected", false, false), String::new(), theme, scale, 0);
-            d.devices.push((status("sleeping", true, true), String::new()));
-            d.devices.push((status("offline", false, false), String::new()));
+            let mut d = Dash::new(HWND::default(), status("selected", "Mouse device", false, false), String::new(), theme, scale, 0);
+            d.devices.push((status("sleeping", "Mouse", true, true), String::new()));
+            d.devices.push((status("offline", "Pad", false, false), String::new()));
             let pad = d.px(28.0);
             let width = d.px(280.0);
             let mut b = Buffer::new(width, d.px(160.0)).unwrap();
@@ -1904,8 +2003,8 @@ mod tests {
             };
             let [selected, sleeping, offline] = draw(&mut d, &mut b);
             let chip_width = |r: RECT| r.right - r.left;
-            assert_eq!(chip_width(selected), chip_width(sleeping));
-            assert_eq!(chip_width(offline), chip_width(sleeping) + d.px(18.0));
+            assert_eq!(chip_width(selected), chip_width(offline));
+            assert_eq!(chip_width(offline), chip_width(sleeping));
             assert_eq!(offline.left, pad);
             assert!(offline.top > sleeping.top && offline.right <= width - pad);
             let marker = POINT { x: offline.right - d.px(14.0), y: offline.top + d.px(17.0) };
@@ -1916,17 +2015,44 @@ mod tests {
             assert!(&*b.px() != without_tooltip.as_slice(), "hovering a disconnected chip shows its tooltip");
 
             d.status = d.devices[2].0.clone();
-            let [previously_selected, _, now_selected] = draw(&mut d, &mut b);
-            assert_eq!(chip_width(previously_selected), chip_width(offline));
-            assert_eq!(chip_width(now_selected), chip_width(selected));
+            let [previously_selected, still_sleeping, now_selected] = draw(&mut d, &mut b);
+            assert_eq!([previously_selected, still_sleeping, now_selected], [selected, sleeping, offline]);
+            let selected_fill = gui::pixel(gui::mix(theme.card, theme.accent, 0.22));
+            assert_ne!(b.px()[(marker.y * width + marker.x) as usize], selected_fill, "the selected chip still shows the offline marker");
             let without_tooltip = b.px().to_vec();
             d.mouse = Some(POINT { x: now_selected.left + d.px(14.0), y: now_selected.top + d.px(17.0) });
             d.device_tooltip(&mut b, pad, width);
             assert!(&*b.px() == without_tooltip.as_slice(), "hovering the selected chip leaves the buffer unchanged");
 
             d.devices[0].0.connected = true;
-            let [reconnected, _, _] = draw(&mut d, &mut b);
-            assert_eq!(chip_width(reconnected), chip_width(selected));
+            assert_eq!(draw(&mut d, &mut b), [selected, sleeping, offline]);
+        }
+    }
+
+    #[test]
+    fn device_chip_labels_use_the_available_pixel_width() {
+        let theme = Theme::dark();
+        let names = ["AirPods Pro", "Wireless controller with a long name"];
+        let mut d = Dash::new(HWND::default(), DeviceStatus { key: "selected".into(), ..Default::default() }, String::new(), theme, 1.0, 0);
+        for name in names {
+            d.devices.push((DeviceStatus { key: name.into(), name: name.into(), connected: true, ..Default::default() }, String::new()));
+        }
+        let width = 540;
+        let mut actual = Buffer::new(width, 100).unwrap();
+        let mut expected = Buffer::new(width, 100).unwrap();
+        d.device_bar(&mut actual, 28, width);
+        let font = d.fonts.get(13, 400, Face::Text);
+        for (i, name) in names.iter().enumerate() {
+            let chip = d.hits.rect_of(ID_DEVICE + 1 + i as u32).unwrap();
+            let label = RECT { left: chip.left + 34, right: chip.right - 24, top: chip.top, bottom: chip.bottom };
+            assert_eq!(actual.measure(name, font).cx > label.right - label.left, i == 1);
+            expected.clear(theme.card);
+            let ellipsis = if i == 1 { DT_END_ELLIPSIS } else { DRAW_TEXT_FORMAT::default() };
+            expected.text(name, font, theme.dim, label, DT_LEFT | DT_VCENTER | DT_SINGLELINE | ellipsis);
+            for y in label.top + 6..label.bottom - 6 {
+                let range = (y * width + label.left) as usize..(y * width + label.right) as usize;
+                assert_eq!(actual.px()[range.clone()], expected.px()[range], "{name}, row {y}");
+            }
         }
     }
 
@@ -2005,10 +2131,29 @@ mod tests {
         assert!(!d.is_full());
         assert!(d.shows_full());
 
-        let (old, _) = line.rsplit_once(SEP).unwrap();
-        assert!(!decode_status(old).unwrap().0.is_charging_estimated());
+        let old = line.split(SEP).take(16).collect::<Vec<_>>().join(&SEP.to_string());
+        assert!(!decode_status(&old).unwrap().0.is_charging_estimated());
         let asleep = DeviceStatus { asleep: true, ..s };
         assert!(!decode_status(&encode_status(&asleep, "")).unwrap().0.is_charging_estimated());
+    }
+
+    #[test]
+    fn cached_reading_and_measurement_time_round_trip() {
+        let s = DeviceStatus {
+            key: "rapoo:1464".into(),
+            percent: 71,
+            charging: true,
+            awaiting_report: true,
+            measured_at: Some(42),
+            ..Default::default()
+        };
+        let line = encode_status(&s, "");
+        let d = decode_status(&line).unwrap().0;
+        assert_eq!((d.percent, d.awaiting_report, d.measured_at), (71, true, Some(42)));
+        assert!(!d.shows_charging());
+        let old = line.split(SEP).take(17).collect::<Vec<_>>().join(&SEP.to_string());
+        let d = decode_status(&old).unwrap().0;
+        assert_eq!((d.percent, d.awaiting_report, d.measured_at), (71, false, None));
     }
 
     #[test]
@@ -2040,7 +2185,7 @@ mod tests {
     }
 
     #[test]
-    fn buds_round_trip_and_short_names() {
+    fn buds_round_trip() {
         let s = DeviceStatus {
             key: "airpods:2014:AirPods Pro".into(),
             name: "AirPods Pro".into(),
@@ -2055,7 +2200,5 @@ mod tests {
         let line = encode_status(&s, "");
         let old: Vec<&str> = line.split(SEP).take(14).collect();
         assert_eq!(decode_status(&old.join(&SEP.to_string())).unwrap().0.buds, None);
-        assert_eq!(short_name("AirPods Pro"), "AirPo...");
-        assert_eq!(short_name("Mouse"), "Mouse");
     }
 }

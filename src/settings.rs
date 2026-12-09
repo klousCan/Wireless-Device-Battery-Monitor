@@ -14,7 +14,7 @@
 use std::collections::{HashMap, HashSet};
 
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, HMENU, MF_CHECKED, MF_ENABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
+    AppendMenuW, CreatePopupMenu, GetMenuItemCount, HMENU, MENU_ITEM_FLAGS, MF_CHECKED, MF_ENABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
 };
 
 use crate::device::{DeviceKind, DeviceStatus, TemperatureUnit};
@@ -59,7 +59,7 @@ pub fn set_threshold(settings_key: &str, device_key: &str, value: i32) -> bool {
 
 /// Low = discharging, a known level, at or below the device's warning level.
 pub fn is_low(s: &DeviceStatus, threshold: i32) -> bool {
-    !s.charging && !s.is_full() && s.connected && s.percent >= 0 && s.percent <= threshold
+    !s.awaiting_report && !s.charging && !s.is_full() && s.connected && s.percent >= 0 && s.percent <= threshold
 }
 
 /// "Colour by level": red at or below the device's warning level, yellow up to twice that, green
@@ -234,18 +234,49 @@ pub fn set_buds_style(settings_key: &str, device_key: &str, style: BudsStyle) ->
 
 // ---- What hovering a device shows ----------------------------------------------------------------
 
-/// What the mouse on a device brings up.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum HoverMode {
-    /// The card (level, time left, chart) - the default.
-    Card,
-    /// Only a short tooltip with the name and level, as in the first versions.
-    Tip,
-    /// Nothing.
-    Off,
-    /// Legacy Hover=3 from before "Card on click" became its own setting (#439).
-    /// Read only: it now means the normal hover card plus the separate click option.
+/// How the taskbar opens a device's information.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u32)]
+pub enum CardOpen {
+    #[default]
+    HoverCard,
+    HoverTip,
+    Nothing,
     Click,
+}
+
+impl CardOpen {
+    fn from_value(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::HoverCard),
+            1 => Some(Self::HoverTip),
+            2 => Some(Self::Nothing),
+            3 => Some(Self::Click),
+            _ => None,
+        }
+    }
+
+    fn from_legacy(hover: Option<u32>, click: Option<u32>) -> Self {
+        // In the old taskbar, a click card suppressed both kinds of hover popup.
+        if click == Some(1) || hover == Some(3) {
+            Self::Click
+        } else {
+            hover.and_then(Self::from_value).unwrap_or_default()
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::HoverCard => n_("Card with details"),
+            Self::HoverTip => n_("Only the name and level (tooltip)"),
+            Self::Nothing => n_("Nothing"),
+            Self::Click => n_("Card on click"),
+        }
+    }
+
+    fn details(self) -> bool {
+        matches!(self, Self::HoverCard | Self::Click)
+    }
 }
 
 fn dword(settings_key: &str, name: &str, device_key: &str) -> Option<u32> {
@@ -257,45 +288,14 @@ fn set_dword(settings_key: &str, name: &str, device_key: &str, v: u32) -> bool {
     inst::create(HKCU, &sub(settings_key, name)).is_some_and(|k| k.set_dword(device_key, v))
 }
 
-pub fn hover_mode(settings_key: &str, device_key: &str) -> HoverMode {
-    match dword(settings_key, "Hover", device_key) {
-        Some(1) => HoverMode::Tip,
-        Some(2) => HoverMode::Off,
-        Some(3) => HoverMode::Click,
-        _ => HoverMode::Card,
-    }
+pub fn card_open(settings_key: &str, device_key: &str) -> CardOpen {
+    dword(settings_key, "CardOpen", device_key)
+        .and_then(CardOpen::from_value)
+        .unwrap_or_else(|| CardOpen::from_legacy(dword(settings_key, "Hover", device_key), dword(settings_key, "CardOnClick", device_key)))
 }
 
-pub fn set_hover_mode(settings_key: &str, device_key: &str, m: HoverMode) -> bool {
-    // Someone on the old Hover=3 value keeps the click card when they pick a hover mode.
-    if m != HoverMode::Click && hover_mode(settings_key, device_key) == HoverMode::Click {
-        set_dword(settings_key, "CardOnClick", device_key, 1);
-    }
-    set_dword(settings_key, "Hover", device_key, match m {
-        HoverMode::Card => 0,
-        HoverMode::Tip => 1,
-        HoverMode::Off => 2,
-        // No longer written; kept only so old registries still decode.
-        HoverMode::Click => 3,
-    })
-}
-
-/// Clicking the device opens its card and pins it until another click (#439). Independent of
-/// what the mouse does while merely passing over the device.
-fn click_card_enabled(hover: HoverMode, flag: bool) -> bool {
-    flag || hover == HoverMode::Click
-}
-
-pub fn card_on_click(settings_key: &str, device_key: &str) -> bool {
-    click_card_enabled(hover_mode(settings_key, device_key), dword(settings_key, "CardOnClick", device_key) == Some(1))
-}
-
-pub fn set_card_on_click(settings_key: &str, device_key: &str, on: bool) -> bool {
-    // Clear the legacy value first: set_hover_mode migrates it into this very setting.
-    if !on && hover_mode(settings_key, device_key) == HoverMode::Click {
-        set_hover_mode(settings_key, device_key, HoverMode::Card);
-    }
-    set_dword(settings_key, "CardOnClick", device_key, on as u32)
+pub fn set_card_open(settings_key: &str, device_key: &str, mode: CardOpen) -> bool {
+    set_dword(settings_key, "CardOpen", device_key, mode as u32)
 }
 
 /// What closes a card opened with "Card on click". The second choice is the default: it behaves
@@ -453,6 +453,248 @@ pub fn set_icon_color(settings_key: &str, device_key: &str, c: IconColor) -> boo
     inst::create(HKCU, &sub(settings_key, "IconColor")).is_some_and(|k| k.set_dword(device_key, encode_color(c)))
 }
 
+// ---- defaults for newly recognized devices ----------------------------------------------------
+
+const NEW_DEVICE_DEFAULTS: &str = "NewDeviceDefaults";
+pub const NEW_DEVICE_PROFILES: &str = n_("New device defaults");
+const INFORMATION_DISPLAY: &str = n_("Information display");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceProfile {
+    Default,
+    Mouse,
+    Keyboard,
+    Headset,
+}
+
+impl DeviceProfile {
+    pub const ALL: [Self; 4] = [Self::Default, Self::Mouse, Self::Keyboard, Self::Headset];
+
+    pub fn for_kind(kind: DeviceKind) -> Self {
+        match kind {
+            DeviceKind::Mouse => Self::Mouse,
+            DeviceKind::Keyboard => Self::Keyboard,
+            DeviceKind::Headset | DeviceKind::Earbuds => Self::Headset,
+            _ => Self::Default,
+        }
+    }
+
+    pub fn label(self) -> String {
+        let kind = match self {
+            Self::Default => return tr("Defaults for all new devices"),
+            Self::Mouse => DeviceKind::Mouse,
+            Self::Keyboard => DeviceKind::Keyboard,
+            Self::Headset => DeviceKind::Headset,
+        };
+        trf("New {device} defaults", &[("device", &kind.label())])
+    }
+
+    fn glyph(self) -> char {
+        match self {
+            Self::Default => glyph::SETTINGS,
+            Self::Mouse => DeviceKind::Mouse.glyph(),
+            Self::Keyboard => DeviceKind::Keyboard.glyph(),
+            Self::Headset => DeviceKind::Headset.glyph(),
+        }
+    }
+
+    fn registry_value(self) -> &'static str {
+        match self {
+            Self::Default => NEW_DEVICE_DEFAULTS,
+            Self::Mouse => "NewMouseDefaults",
+            Self::Keyboard => "NewKeyboardDefaults",
+            Self::Headset => "NewHeadsetDefaults",
+        }
+    }
+
+    fn stored(self, settings_key: &str) -> Option<NewDeviceDefaults> {
+        util::reg_get_string(settings_key, self.registry_value()).and_then(|value| NewDeviceDefaults::decode(&value))
+    }
+
+    fn effective(self, settings_key: &str) -> Option<NewDeviceDefaults> {
+        self.stored(settings_key).or_else(|| {
+            (self != Self::Default).then(|| Self::Default.stored(settings_key)).flatten()
+        })
+    }
+
+    pub fn current(self, settings_key: &str) -> NewDeviceDefaults {
+        self.effective(settings_key).unwrap_or_else(NewDeviceDefaults::built_in)
+    }
+
+    /// Editing an inherited profile starts from its effective values. Choosing an already
+    /// selected option leaves it following the shared defaults.
+    pub fn edit(self, settings_key: &str, action: ProfileAction) -> bool {
+        if action == ProfileAction::FollowDefault {
+            return self.use_default(settings_key);
+        }
+        let current = self.current(settings_key);
+        let mut next = current;
+        match action {
+            ProfileAction::Display(mode) => next.open = mode,
+            ProfileAction::ToggleChart => next.chart = !next.chart,
+            ProfileAction::ToggleTime => next.time = !next.time,
+            ProfileAction::SetColor(color) => next.color = color,
+            ProfileAction::ToggleGlow => next.glow = !next.glow,
+            ProfileAction::WarningThreshold(level) => next.threshold = level,
+            ProfileAction::ToggleRedIcon => next.red = !next.red,
+            _ => return false,
+        }
+        next == current || next.save(settings_key, self)
+    }
+
+    pub fn set_notifications(self, settings_key: &str, prefs: crate::alerts::Preferences) -> bool {
+        let current = self.current(settings_key);
+        let next = NewDeviceDefaults { notify: prefs.notify, notify_threshold: prefs.notify_threshold, ..current };
+        next == current || next.save(settings_key, self)
+    }
+
+    /// Ticking a profile saves the device's settings for it; ticking it again, while it still
+    /// holds exactly those settings, takes the saved profile away (the kind follows the shared
+    /// defaults again, and the shared defaults fall back to the built-in ones).
+    pub fn toggle_saved(self, settings_key: &str, defaults: NewDeviceDefaults) -> bool {
+        if self.stored(settings_key) == Some(defaults) {
+            util::reg_delete_value(settings_key, self.registry_value())
+        } else {
+            defaults.save(settings_key, self)
+        }
+    }
+
+    pub fn use_default(self, settings_key: &str) -> bool {
+        self != Self::Default
+            && (util::reg_get_string(settings_key, self.registry_value()).is_none()
+                || util::reg_delete_value(settings_key, self.registry_value()))
+    }
+}
+
+/// The settings copied from the source device. The icon colour can be a brand preference;
+/// rendering resolves it with the receiving device's vendor ID.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NewDeviceDefaults {
+    open: CardOpen,
+    chart: bool,
+    time: bool,
+    color: IconColor,
+    glow: bool,
+    threshold: i32,
+    red: bool,
+    notify: bool,
+    notify_threshold: u32,
+}
+
+impl NewDeviceDefaults {
+    pub fn from_device(settings_key: &str, key: &str) -> Self {
+        let alerts = battery_alerts(settings_key, key);
+        Self {
+            open: card_open(settings_key, key),
+            chart: card_chart(settings_key, key),
+            time: card_time(settings_key, key),
+            color: icon_color(settings_key, key),
+            glow: glow(settings_key, key),
+            threshold: threshold(settings_key, key),
+            red: red_icon(settings_key, key),
+            notify: alerts.notify,
+            notify_threshold: alerts.notify_threshold,
+        }
+    }
+
+    fn encode(self) -> String {
+        let values = [
+            1, self.open as u32, self.chart.into(), self.time.into(), encode_color(self.color),
+            self.glow.into(), self.threshold as u32, self.red.into(), self.notify.into(), self.notify_threshold,
+        ];
+        values.map(|value| value.to_string()).join("|")
+    }
+
+    fn decode(value: &str) -> Option<Self> {
+        let fields = value.split('|').collect::<Vec<_>>();
+        let ["1", open, chart, time, color, glow, threshold, red, notify, notify_threshold] = fields.as_slice() else { return None };
+        let switch = |value: &str| match value {
+            "0" => Some(false),
+            "1" => Some(true),
+            _ => None,
+        };
+        let threshold = threshold.parse().ok().filter(|level| THRESHOLDS.contains(level))?;
+        let notify_threshold = notify_threshold.parse().ok().filter(|level| *level <= crate::alerts::Preferences::MAX_THRESHOLD)?;
+        Some(Self {
+            open: CardOpen::from_value(open.parse().ok()?)?,
+            chart: switch(chart)?,
+            time: switch(time)?,
+            color: decode_color(color.parse().ok()?),
+            glow: switch(glow)?,
+            threshold,
+            red: switch(red)?,
+            notify: switch(notify)?,
+            notify_threshold,
+        })
+    }
+
+    pub fn save(self, settings_key: &str, profile: DeviceProfile) -> bool {
+        util::reg_set_string(settings_key, profile.registry_value(), &self.encode())
+    }
+
+    fn built_in() -> Self {
+        let alerts = crate::alerts::Preferences::default();
+        Self {
+            open: CardOpen::default(), chart: true, time: true, color: IconColor::Taskbar, glow: false,
+            threshold: DEFAULT_THRESHOLD, red: false, notify: alerts.notify, notify_threshold: alerts.notify_threshold,
+        }
+    }
+
+    pub fn custom_rgb(self) -> Option<(u8, u8, u8)> {
+        match self.color {
+            IconColor::Rgb(r, g, b) => Some((r, g, b)),
+            _ => None,
+        }
+    }
+
+    pub fn notifications(self) -> crate::alerts::Preferences {
+        crate::alerts::Preferences { notify: self.notify, notify_threshold: self.notify_threshold, vibration: None }
+    }
+
+    fn append_summary(self, menu: HMENU) {
+        let mode = tr(self.open.label());
+        let mode = match self.open {
+            CardOpen::HoverCard | CardOpen::HoverTip => format!("{} · {mode}", tr("On hover")),
+            _ => mode,
+        };
+        let color = match self.color {
+            IconColor::Taskbar => tr("Taskbar colour"),
+            IconColor::Brand => tr("Brand colour"),
+            IconColor::Rgb(r, g, b) => PRESETS.iter().find(|(_, rgb)| *rgb == (r, g, b))
+                .map_or_else(|| format!("#{r:02X}{g:02X}{b:02X}"), |(label, _)| tr(label)),
+        };
+        let mark = |on| if on { MF_CHECKED } else { MF_UNCHECKED };
+        let rows = [
+            (format!("{} · {mode}", tr(INFORMATION_DISPLAY)), MF_UNCHECKED),
+            (tr("Battery chart on the card"), mark(self.chart)),
+            (tr("Time left on the card"), mark(self.time)),
+            (format!("{} · {color}", tr("Icon colour")), MF_UNCHECKED),
+            (tr("Glowing icon"), mark(self.glow)),
+            (trf("Red warning at or below {level}%", &[("level", &self.threshold.to_string())]), MF_UNCHECKED),
+            (tr("Red icon at the warning level"), mark(self.red)),
+            (tr("Windows low-battery notification"), mark(self.notify)),
+            (format!("{} · {}%", tr("Notification threshold (%)"), self.notify_threshold), MF_UNCHECKED),
+        ];
+        unsafe {
+            for (label, check) in rows {
+                let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED | check, 0, &hs(&label));
+            }
+        }
+    }
+
+    fn device_values(self) -> [(&'static str, u32); 7] {
+        [
+            ("CardOpen", self.open as u32),
+            ("CardChart", self.chart.into()),
+            ("CardTime", self.time.into()),
+            ("IconColor", encode_color(self.color)),
+            ("Glow", self.glow.into()),
+            ("Thresholds", self.threshold as u32),
+            ("RedIcon", self.red.into()),
+        ]
+    }
+}
+
 /// Path of the user's own icon (ICO, PNG, ...) for a device, if one was chosen (#476).
 pub fn icon_file(settings_key: &str, device_key: &str) -> Option<String> {
     inst::open(HKCU, &sub(settings_key, "IconFile"), false)
@@ -470,6 +712,38 @@ pub fn clear_icon_file(settings_key: &str, device_key: &str) -> bool {
         k.delete_value(device_key);
         true
     })
+}
+
+/// Picture behind the card of a device (the hover card), if the user chose one.
+pub fn card_bg_file(settings_key: &str, device_key: &str) -> Option<String> {
+    inst::open(HKCU, &sub(settings_key, "CardBgFile"), false)
+        .and_then(|k| k.get(device_key))
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+pub fn set_card_bg_file(settings_key: &str, device_key: &str, path: &str) -> bool {
+    inst::create(HKCU, &sub(settings_key, "CardBgFile")).is_some_and(|k| k.set_string(device_key, path))
+}
+
+pub fn clear_card_bg_file(settings_key: &str, device_key: &str) -> bool {
+    inst::open(HKCU, &sub(settings_key, "CardBgFile"), true).is_none_or(|k| {
+        k.delete_value(device_key);
+        true
+    })
+}
+
+/// How much of the card's own colour lies over its picture, in percent (the picture shows
+/// through the rest), so the text stays readable.
+pub const CARD_BG_DIMS: [u32; 4] = [30, 45, 60, 75];
+pub const CARD_BG_DIM_DEFAULT: u32 = 60;
+
+pub fn card_bg_dim(settings_key: &str, device_key: &str) -> u32 {
+    dword(settings_key, "CardBgDim", device_key).filter(|v| *v <= 100).unwrap_or(CARD_BG_DIM_DEFAULT)
+}
+
+pub fn set_card_bg_dim(settings_key: &str, device_key: &str, percent: u32) -> bool {
+    set_dword(settings_key, "CardBgDim", device_key, percent.min(100))
 }
 
 // ---- "Show on the taskbar" --------------------------------------------------------------------
@@ -603,6 +877,7 @@ const DEVICE_SUBKEYS: &[&str] = &[
     "BudsLayout",
     "IconColor",
     "IconFile",
+    "CardOpen",
     "Hover",
     "CardOnClick",
     "CardDismiss",
@@ -641,14 +916,8 @@ fn delete_device_values(settings_key: &str, device_keys: &[impl AsRef<str>]) {
 /// Deletes every setting BatteryHub keeps for one device (name, order, warning levels, colours,
 /// hover, when it was last seen and what it was): "Delete device" in the dashboard.
 pub fn forget_device(settings_key: &str, device_key: &str) {
-    delete_device_values(settings_key, &[device_key]);
-    // Connections joined into it have no device to be read as any more.
-    for (member, target) in merged_targets(settings_key) {
-        if target == device_key {
-            clear_merged(settings_key, &member);
-            delete_device_values(settings_key, &[member]);
-        }
-    }
+    let keys = connection_keys(&merged_targets(settings_key), device_key);
+    delete_device_values(settings_key, &keys);
 }
 
 // ---- two connections of one device (#644) ------------------------------------------------------
@@ -725,6 +994,14 @@ pub fn merged_members(map: &HashMap<String, String>, key: &str) -> Vec<String> {
     map.iter().filter(|(member, target)| *member == key || *target == key).map(|(member, _)| member.clone()).collect()
 }
 
+/// All connection keys of a physical device, including its kept key.
+pub fn connection_keys(map: &HashMap<String, String>, key: &str) -> Vec<String> {
+    let root = resolve_merged(map, key);
+    let mut keys: Vec<String> = map.keys().filter(|k| **k != root && resolve_merged(map, k) == root).cloned().collect();
+    keys.push(root);
+    keys
+}
+
 /// Invisible per-device mark left after a join is undone. It keeps "Separate" from being offered
 /// again on a device that is already apart; it is never shown in the UI.
 pub fn mark_separated(settings_key: &str, keys: &[String]) {
@@ -781,6 +1058,16 @@ pub fn mark_duplicate_prompt_asked(settings_key: &str, a: &str, b: &str) -> bool
 /// Moves the settings of `from` under `to` (values already on `to` win), preserving their types.
 /// Called before set_merged; restore_device_settings undoes it.
 pub fn move_device_settings(settings_key: &str, from: &str, to: &str) {
+    // Keep each explicit opening mode together when a newer setting meets old hover/click values.
+    for key in [from, to] {
+        if dword(settings_key, "CardOpen", key).is_none() {
+            let hover = dword(settings_key, "Hover", key);
+            let click = dword(settings_key, "CardOnClick", key);
+            if hover.is_some() || click.is_some() {
+                set_card_open(settings_key, key, CardOpen::from_legacy(hover, click));
+            }
+        }
+    }
     // `to`'s status line is overwritten with `from`'s readings while they are one device. Kept from
     // before the first join only.
     if !merged_targets(settings_key).values().any(|t| t == to)
@@ -792,8 +1079,7 @@ pub fn move_device_settings(settings_key: &str, from: &str, to: &str) {
         let (Some(dst), Some(src)) = (inst::create(HKCU, &sub(settings_key, name)), inst::open(HKCU, &sub(settings_key, name), false)) else {
             continue;
         };
-        let has_dst = dst.get(to).is_some_and(|v| !v.is_empty() && v != "0x00000000");
-        if !has_dst
+        if dst.get(to).is_none()
             && dst.copy_value(&src, from, to)
             && let Some(copied) = inst::create(HKCU, &before_join(settings_key, "Copied"))
         {
@@ -868,6 +1154,40 @@ pub fn set_known(settings_key: &str, device_key: &str, line: &str) -> bool {
     inst::create(HKCU, &sub(settings_key, "Known")).is_some_and(|k| k.set_string(device_key, line))
 }
 
+/// Dates a device on its first result in this process. Registry evidence from older versions
+/// also counts, including devices that never received a Seen value. After forgetting, the
+/// same key is eligible again because cleanup removes both the date and its preferences.
+pub fn register_device(settings_key: &str, key: &str, kind: DeviceKind, now: u64, has_history: bool) -> bool {
+    let mark = || set_dword(settings_key, "Seen", key, now as u32);
+    if dword(settings_key, "Seen", key).is_some() {
+        return mark();
+    }
+    let settings_exist = || {
+        DEVICE_SUBKEYS.iter().copied().chain(["Known"]).any(|name| {
+            inst::open(HKCU, &sub(settings_key, name), false).is_some_and(|k| k.get(key).is_some())
+        })
+    };
+    let defaults = DeviceProfile::for_kind(kind).effective(settings_key)
+        .filter(|_| !has_history && !settings_exist());
+    let Some(defaults) = defaults else { return mark() };
+
+    let values = defaults.device_values();
+    let alerts = defaults.notifications();
+    if values.into_iter().all(|(name, value)| set_dword(settings_key, name, key, value))
+        && set_battery_alerts(settings_key, key, alerts)
+        && mark()
+    {
+        return true;
+    }
+    // Leave a failed first registration retryable. No previous preferences exist for this key.
+    for name in values.map(|(name, _)| name).into_iter().chain(["BatteryAlerts"]) {
+        if let Some(k) = inst::open(HKCU, &sub(settings_key, name), true) {
+            k.delete_value(key);
+        }
+    }
+    false
+}
+
 /// Remembers that these devices were connected at `now` (Unix time, UTC).
 pub fn mark_seen(settings_key: &str, keys: &[String], now: u64) -> bool {
     inst::create(HKCU, &sub(settings_key, "Seen")).is_some_and(|k| keys.iter().all(|key| k.set_dword(key, now as u32)))
@@ -900,10 +1220,10 @@ pub fn forget_unseen(settings_key: &str, now: u64) -> Vec<String> {
     if !undated.is_empty() {
         mark_seen(settings_key, &undated, now);
     }
-    let stay = kept(settings_key);
-    let mut gone = expired(&seen, &merged_targets(settings_key), now);
-    // A device kept on the taskbar is not forgotten while it is away.
-    gone.retain(|k| !stay.contains(k));
+    let merged = merged_targets(settings_key);
+    let kept_roots: HashSet<_> = kept(settings_key).iter().map(|k| resolve_merged(&merged, k)).collect();
+    let mut gone = expired(&seen, &merged, now);
+    gone.retain(|k| !kept_roots.contains(&resolve_merged(&merged, k)));
     if gone.is_empty() {
         return gone;
     }
@@ -915,7 +1235,7 @@ pub fn forget_unseen(settings_key: &str, now: u64) -> Vec<String> {
 
 /// Menu ids: BASE + device index * STRIDE + one of the item offsets below.
 pub const MENU_BASE: usize = 1000;
-const STRIDE: usize = 56;
+const STRIDE: usize = 64;
 /// Ids of the dynamic "Join with..." submenu: BASE + device index * MERGE_STRIDE + target index.
 /// Kept far above the device ids so a menu command can never be mistaken for a device action.
 pub const MERGE_ID_BASE: usize = 10000;
@@ -953,11 +1273,58 @@ const ITEM_BATTERY_ONLY: usize = 37;
 const ITEM_RISE_CHARGING: usize = 38;
 const ITEM_GLOW: usize = 39;
 const ITEM_BUDS: usize = 48; // + index into BudsStyle::ALL
+const ITEM_SPEED_TEST: usize = 54;
+const ITEM_CARD_BG: usize = 55;
+const ITEM_RESET_CARD_BG: usize = 56;
+const ITEM_CARD_BG_DIM: usize = 57; // + index into CARD_BG_DIMS
+const ITEM_SAVE_PROFILE_FIRST: usize = 15;
 const _: () = assert!(ITEM_COLOR_PRESET + PRESETS.len() <= ITEM_HOVER_CARD && ITEM_BATTERY_ONLY < STRIDE && ITEM_KEEP < STRIDE);
-const _: () = assert!(ITEM_THRESHOLD + THRESHOLDS.len() <= ITEM_MOVE_BACK && ITEM_RESET_HISTORY < STRIDE);
+const _: () = assert!(ITEM_THRESHOLD + THRESHOLDS.len() <= ITEM_SAVE_PROFILE_FIRST && ITEM_SAVE_PROFILE_FIRST + DeviceProfile::ALL.len() <= ITEM_MOVE_BACK && ITEM_RESET_HISTORY < STRIDE);
 const _: () = assert!(ITEM_RESET_ICON < STRIDE);
-const _: () = assert!(ITEM_BUDS + BudsStyle::ALL.len() <= STRIDE);
+const _: () = assert!(ITEM_BUDS + BudsStyle::ALL.len() <= ITEM_SPEED_TEST && ITEM_SPEED_TEST < STRIDE);
 const _: () = assert!(ITEM_CARD_DISMISS_CLICK < STRIDE && ITEM_SAME_NAME_PROMPT < STRIDE);
+const _: () = assert!(ITEM_CARD_BG_DIM + CARD_BG_DIMS.len() <= STRIDE);
+
+const PROFILE_MENU_BASE: usize = 400;
+const PROFILE_FOLLOW_DEFAULT: usize = 0;
+const _: () = assert!(PROFILE_MENU_BASE + STRIDE * DeviceProfile::ALL.len() <= MENU_BASE);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ProfileAction {
+    FollowDefault,
+    Display(CardOpen),
+    ToggleChart,
+    ToggleTime,
+    SetColor(IconColor),
+    ChooseColor,
+    ToggleGlow,
+    WarningThreshold(i32),
+    ToggleRedIcon,
+    BatteryAlerts,
+}
+
+pub fn decode_profile_menu_id(id: usize) -> Option<(DeviceProfile, ProfileAction)> {
+    let relative = id.checked_sub(PROFILE_MENU_BASE)?;
+    let profile = *DeviceProfile::ALL.get(relative / STRIDE)?;
+    let item = relative % STRIDE;
+    let action = if item == PROFILE_FOLLOW_DEFAULT && profile != DeviceProfile::Default {
+        ProfileAction::FollowDefault
+    } else {
+        match decode_menu_id(MENU_BASE + item)?.1 {
+            DeviceAction::CardOpen(mode) => ProfileAction::Display(mode),
+            DeviceAction::ToggleCardChart => ProfileAction::ToggleChart,
+            DeviceAction::ToggleCardTime => ProfileAction::ToggleTime,
+            DeviceAction::IconColor(color) => ProfileAction::SetColor(color),
+            DeviceAction::CustomColor => ProfileAction::ChooseColor,
+            DeviceAction::ToggleGlow => ProfileAction::ToggleGlow,
+            DeviceAction::Threshold(level) => ProfileAction::WarningThreshold(level),
+            DeviceAction::ToggleRedIcon => ProfileAction::ToggleRedIcon,
+            DeviceAction::BatteryAlerts => ProfileAction::BatteryAlerts,
+            _ => return None,
+        }
+    };
+    Some((profile, action))
+}
 
 /// What a device menu item asks for.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -966,6 +1333,7 @@ pub enum DeviceAction {
     ToggleKeep,
     /// Open the dashboard on a tab (0 overview, 1 history, 2 statistics).
     Dashboard(u8),
+    SpeedTest,
     Rename,
     ResetName,
     BatteryAlerts,
@@ -974,9 +1342,8 @@ pub enum DeviceAction {
     IconColor(IconColor),
     CustomColor,
     ToggleShown,
-    Hover(HoverMode),
-    /// Open and pin the card on a left click, regardless of the hover setting (#439).
-    ToggleCardOnClick,
+    CardOpen(CardOpen),
+    SaveProfile(DeviceProfile),
     /// Pick what closes a card opened by a click.
     CardDismiss(CardDismiss),
     ToggleCardChart,
@@ -994,6 +1361,12 @@ pub enum DeviceAction {
     CustomIcon,
     /// Go back to the built-in icon (#476).
     ResetIcon,
+    /// Choose a picture for the background of this device's card.
+    CardBackground,
+    /// Go back to the plain card background.
+    ResetCardBackground,
+    /// How strongly the card's colour covers its picture (percent).
+    CardBgDim(u32),
     Threshold(i32),
     /// One place to the left (up on a vertical taskbar), or to the right (down).
     Move(bool),
@@ -1001,9 +1374,111 @@ pub enum DeviceAction {
     ResetHistory,
 }
 
-/// Appends one submenu per device ("Name (32%, on battery)"), in three sections: information
-/// (dashboard, history, statistics), management (rename) and warnings. Every item has an icon.
-/// `renamed` holds the keys that have a name of the user's.
+fn checked(on: bool) -> MENU_ITEM_FLAGS {
+    if on { MF_CHECKED } else { MF_UNCHECKED }
+}
+
+fn attach_submenu(menu: HMENU, sub: HMENU, label: &str, icons: &mut MenuIcons, glyph: char) {
+    unsafe {
+        let pos = GetMenuItemCount(Some(menu));
+        let _ = AppendMenuW(menu, MF_STRING | MF_POPUP, sub.0 as usize, &hs(label));
+        icons.set(menu, pos as u32, true, glyph);
+    }
+}
+
+fn checkbox(menu: HMENU, id: usize, label: &str, enabled: bool, icons: &mut MenuIcons, glyph: char) {
+    unsafe { let _ = AppendMenuW(menu, MF_STRING | checked(enabled), id, &hs(label)); }
+    icons.set(menu, id as u32, false, glyph);
+}
+
+fn append_card_choices(
+    info: HMENU, id: &impl Fn(usize) -> usize, mode: CardOpen, details: Option<(bool, bool)>, icons: &mut MenuIcons,
+) {
+    unsafe {
+        if let Ok(hover) = CreatePopupMenu() {
+            for (item, choice) in [(ITEM_HOVER_CARD, CardOpen::HoverCard), (ITEM_HOVER_TIP, CardOpen::HoverTip)] {
+                let _ = AppendMenuW(hover, MF_STRING | checked(mode == choice), id(item), &hs(&tr(choice.label())));
+            }
+            let selected = matches!(mode, CardOpen::HoverCard | CardOpen::HoverTip);
+            let _ = AppendMenuW(info, MF_STRING | MF_POPUP | checked(selected), hover.0 as usize, &hs(&tr("On hover")));
+        }
+        for (item, choice) in [(ITEM_CARD_ON_CLICK, CardOpen::Click), (ITEM_HOVER_OFF, CardOpen::Nothing)] {
+            let _ = AppendMenuW(info, MF_STRING | checked(mode == choice), id(item), &hs(&tr(choice.label())));
+        }
+        if mode.details() && let Some((chart, time)) = details {
+            let _ = AppendMenuW(info, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
+            checkbox(info, id(ITEM_CARD_CHART), &tr("Battery chart on the card"), chart, icons, glyph::STATISTICS);
+            checkbox(info, id(ITEM_CARD_TIME), &tr("Time left on the card"), time, icons, glyph::CLOCK);
+        }
+    }
+}
+
+fn append_icon_colours(menu: HMENU, id: &impl Fn(usize) -> usize, current: IconColor, brand_available: bool, icons: &mut MenuIcons) {
+    unsafe {
+        let Ok(colors) = CreatePopupMenu() else { return };
+        let current = if current == IconColor::Brand && !brand_available { IconColor::Taskbar } else { current };
+        let brand = if brand_available { MF_ENABLED } else { MF_GRAYED };
+        let _ = AppendMenuW(colors, MF_STRING | checked(current == IconColor::Taskbar), id(ITEM_COLOR_TASKBAR), &hs(&tr("Taskbar colour")));
+        let _ = AppendMenuW(colors, MF_STRING | brand | checked(current == IconColor::Brand), id(ITEM_COLOR_BRAND), &hs(&tr("Brand colour")));
+        let _ = AppendMenuW(colors, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
+        let mut preset = false;
+        for (j, (name, (r, g, b))) in PRESETS.iter().enumerate() {
+            let on = current == IconColor::Rgb(*r, *g, *b);
+            preset |= on;
+            let _ = AppendMenuW(colors, MF_STRING | checked(on), id(ITEM_COLOR_PRESET + j), &hs(&tr(name)));
+        }
+        let _ = AppendMenuW(colors, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
+        let own = matches!(current, IconColor::Rgb(..)) && !preset;
+        let _ = AppendMenuW(colors, MF_STRING | checked(own), id(ITEM_COLOR_CUSTOM), &hs(&tr("Custom colour...")));
+        attach_submenu(menu, colors, &tr("Icon colour"), icons, glyph::COLOR);
+    }
+}
+
+fn append_warning_levels(menu: HMENU, id: &impl Fn(usize) -> usize, current: i32, icons: &mut MenuIcons) {
+    unsafe {
+        let Ok(levels) = CreatePopupMenu() else { return };
+        for (j, t) in THRESHOLDS.iter().enumerate() {
+            let def = if *t == DEFAULT_THRESHOLD { format!("  ({})", tr("default")) } else { String::new() };
+            let _ = AppendMenuW(levels, MF_STRING | checked(*t == current), id(ITEM_THRESHOLD + j), &hs(&format!("{t}%{def}")));
+        }
+        let label = trf("Red warning at or below {level}%", &[("level", &current.to_string())]);
+        attach_submenu(menu, levels, &label, icons, glyph::WARNING);
+    }
+}
+
+/// Settings for the four new-device defaults, with the same controls as the device menus.
+pub fn append_device_profiles(menu: HMENU, settings_key: &str, icons: &mut MenuIcons) {
+    unsafe {
+        let Ok(profiles) = CreatePopupMenu() else { return };
+        for (index, profile) in DeviceProfile::ALL.into_iter().enumerate() {
+            let Ok(details) = CreatePopupMenu() else { continue };
+            let id = |item| PROFILE_MENU_BASE + index * STRIDE + item;
+            let values = profile.current(settings_key);
+            if profile != DeviceProfile::Default {
+                checkbox(details, id(PROFILE_FOLLOW_DEFAULT), &tr("Follow the defaults for all new devices"),
+                         profile.stored(settings_key).is_none(), icons, glyph::SYNC);
+                let _ = AppendMenuW(details, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
+            }
+            if let Ok(info) = CreatePopupMenu() {
+                append_card_choices(info, &id, values.open, Some((values.chart, values.time)), icons);
+                MenuIcons::check_or_icon(info);
+                attach_submenu(details, info, &tr(INFORMATION_DISPLAY), icons, glyph::INFO);
+            }
+            append_icon_colours(details, &id, values.color, true, icons);
+            checkbox(details, id(ITEM_GLOW), &tr("Glowing icon"), values.glow, icons, glyph::GLOW);
+            append_warning_levels(details, &id, values.threshold, icons);
+            checkbox(details, id(ITEM_RED_ICON), &tr("Red icon at the warning level"), values.red, icons, glyph::WARNING);
+            let alerts = format!("{}  ·  {}%", tr("Battery alerts..."), values.notify_threshold);
+            checkbox(details, id(ITEM_BATTERY_ALERTS), &alerts, values.notify, icons, glyph::BELL);
+            MenuIcons::check_or_icon(details);
+            attach_submenu(profiles, details, &profile.label(), icons, profile.glyph());
+        }
+        attach_submenu(menu, profiles, &tr(NEW_DEVICE_PROFILES), icons, glyph::SETTINGS);
+    }
+}
+
+/// Appends one submenu per device ("Name (32%, on battery)") with device actions and the settings that can be inherited.
+/// `renamed` holds the keys that have a name of the user's. Returns the values shown in each save preview.
 pub fn append_device_menus(
     menu: HMENU,
     devices: &[DeviceStatus],
@@ -1014,7 +1489,8 @@ pub fn append_device_menus(
     vertical: bool,
     units: TemperatureUnit,
     icons: &mut MenuIcons,
-) {
+) -> Vec<Option<NewDeviceDefaults>> {
+    let mut previews = vec![None; devices.len()];
     unsafe {
         for (i, d) in devices.iter().enumerate() {
             let Ok(sub) = CreatePopupMenu() else { continue };
@@ -1022,6 +1498,9 @@ pub fn append_device_menus(
             let id = |item: usize| MENU_BASE + i * STRIDE + item;
             // System sensors have their own readings and settings.
             let sys = d.is_system();
+            // The network sensor has no icon of its own: custom and glowing icons do not apply.
+            let network = d.kind == DeviceKind::Network;
+            let icon_flags = if network { MF_GRAYED } else { MF_ENABLED };
             let state = if sys { d.level_in(units) } else { d.charge_text() };
             let _ = AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, &hs(&format!("{} - {state}", d.name)));
             let _ = AppendMenuW(sub, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
@@ -1038,7 +1517,11 @@ pub fn append_device_menus(
                 let _ = AppendMenuW(sub, MF_STRING | grey, id(item), &hs(&tr(label)));
                 icons.set(sub, id(item) as u32, false, g);
             }
-            if !sys {
+            if network {
+                let _ = AppendMenuW(sub, MF_STRING, id(ITEM_SPEED_TEST), &hs(&tr("Internet speed test (browser)...")));
+                icons.set(sub, id(ITEM_SPEED_TEST) as u32, false, glyph::STATISTICS);
+            }
+            if !sys || network {
                 let _ = AppendMenuW(sub, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
             }
             let _ = AppendMenuW(sub, MF_STRING, id(ITEM_RENAME), &hs(&tr("Rename device...")));
@@ -1047,52 +1530,43 @@ pub fn append_device_menus(
                 let _ = AppendMenuW(sub, MF_STRING, id(ITEM_RESET_NAME), &hs(&tr("Use the device's own name")));
                 icons.set(sub, id(ITEM_RESET_NAME) as u32, false, glyph::RESET);
             }
-            let _ = AppendMenuW(sub, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
-            if !sys {
-                // Red warning level.
-                if let Ok(levels) = CreatePopupMenu() {
-                    let current = threshold(settings_key, &d.key);
-                    for (j, t) in THRESHOLDS.iter().enumerate() {
-                        let check = if *t == current { MF_CHECKED } else { MF_UNCHECKED };
-                        let def = if *t == DEFAULT_THRESHOLD { format!("  ({})", tr("default")) } else { String::new() };
-                        let _ = AppendMenuW(levels, MF_STRING | check, id(ITEM_THRESHOLD + j), &hs(&format!("{t}%{def}")));
-                    }
-                    let n = windows::Win32::UI::WindowsAndMessaging::GetMenuItemCount(Some(sub));
-                    let _ = AppendMenuW(
-                        sub,
-                        MF_STRING | MF_POPUP,
-                        levels.0 as usize,
-                        &hs(&trf("Red warning at or below {level}%", &[("level", &current.to_string())])),
-                    );
-                    icons.set(sub, n as u32, true, glyph::WARNING);
+            // The user's own icon overrides the built-in one (#476). The network sensor draws
+            // speeds instead of an icon, so choosing one is not offered there.
+            let _ = AppendMenuW(sub, MF_STRING | icon_flags, id(ITEM_CUSTOM_ICON), &hs(&tr("Custom icon...")));
+            icons.set(sub, id(ITEM_CUSTOM_ICON) as u32, false, glyph::PICTURE);
+            // Always show the reset entry, so it is easy to find after setting a custom icon; it is
+            // clickable only while an icon of the user's is actually saved.
+            let has_custom = icon_file(settings_key, &d.key).is_some();
+            let _ = AppendMenuW(
+                sub,
+                MF_STRING | if has_custom { MF_ENABLED } else { MF_GRAYED },
+                id(ITEM_RESET_ICON),
+                &hs(&tr("Use the built-in icon")),
+            );
+            icons.set(sub, id(ITEM_RESET_ICON) as u32, false, glyph::RESET);
+            // A picture behind the card of the device; the card's colour stays over it, so the text
+            // keeps reading well. The reset entry and the dimming choice need a picture.
+            let has_bg = card_bg_file(settings_key, &d.key).is_some();
+            let _ = AppendMenuW(sub, MF_STRING, id(ITEM_CARD_BG), &hs(&tr("Card background...")));
+            icons.set(sub, id(ITEM_CARD_BG) as u32, false, glyph::PICTURE);
+            let _ = AppendMenuW(
+                sub,
+                MF_STRING | if has_bg { MF_ENABLED } else { MF_GRAYED },
+                id(ITEM_RESET_CARD_BG),
+                &hs(&tr("Use the plain card background")),
+            );
+            icons.set(sub, id(ITEM_RESET_CARD_BG) as u32, false, glyph::RESET);
+            if has_bg && let Ok(dims) = CreatePopupMenu() {
+                let current = card_bg_dim(settings_key, &d.key);
+                for (j, percent) in CARD_BG_DIMS.iter().enumerate() {
+                    let check = if *percent == current { MF_CHECKED } else { MF_UNCHECKED };
+                    let _ = AppendMenuW(dims, MF_STRING | check, id(ITEM_CARD_BG_DIM + j), &hs(&format!("{percent} %")));
                 }
-                let _ = AppendMenuW(sub, MF_STRING, id(ITEM_BATTERY_ALERTS), &hs(&tr("Battery alerts...")));
-                icons.set(sub, id(ITEM_BATTERY_ALERTS) as u32, false, glyph::BELL);
-                let check = if red_icon(settings_key, &d.key) { MF_CHECKED } else { MF_UNCHECKED };
-                let _ = AppendMenuW(sub, MF_STRING | check, id(ITEM_RED_ICON), &hs(&tr("Red icon at the warning level")));
-                icons.set(sub, id(ITEM_RED_ICON) as u32, false, glyph::WARNING);
-            }
-            // Icon colour: the taskbar's, the brand's, a ready-made one or the user's own.
-            if let Ok(colors) = CreatePopupMenu() {
-                let current = icon_color(settings_key, &d.key);
-                let check = |on: bool| if on { MF_CHECKED } else { MF_UNCHECKED };
-                let brand = if brand_rgb(d.vid).is_some() { MF_ENABLED } else { MF_GRAYED };
-                let _ = AppendMenuW(colors, MF_STRING | check(current == IconColor::Taskbar), id(ITEM_COLOR_TASKBAR), &hs(&tr("Taskbar colour")));
-                let _ = AppendMenuW(colors, MF_STRING | brand | check(current == IconColor::Brand), id(ITEM_COLOR_BRAND), &hs(&tr("Brand colour")));
-                let _ = AppendMenuW(colors, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
-                let mut preset = false;
-                for (j, (name, (r, g, b))) in PRESETS.iter().enumerate() {
-                    let on = current == IconColor::Rgb(*r, *g, *b);
-                    preset |= on;
-                    let _ = AppendMenuW(colors, MF_STRING | check(on), id(ITEM_COLOR_PRESET + j), &hs(&tr(name)));
-                }
-                let _ = AppendMenuW(colors, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
-                let own = matches!(current, IconColor::Rgb(..)) && !preset;
-                let _ = AppendMenuW(colors, MF_STRING | check(own), id(ITEM_COLOR_CUSTOM), &hs(&tr("Custom colour...")));
                 let n = windows::Win32::UI::WindowsAndMessaging::GetMenuItemCount(Some(sub));
-                let _ = AppendMenuW(sub, MF_STRING | MF_POPUP, colors.0 as usize, &hs(&tr("Icon colour")));
-                icons.set(sub, n as u32, true, glyph::COLOR);
+                let _ = AppendMenuW(sub, MF_STRING | MF_POPUP, dims.0 as usize, &hs(&tr("Card colour over the picture")));
+                icons.set(sub, n as u32, true, glyph::PICTURE);
             }
+            let _ = AppendMenuW(sub, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
             if d.kind == DeviceKind::Earbuds
                 && d.buds.is_some()
                 && let Ok(layouts) = CreatePopupMenu()
@@ -1106,20 +1580,6 @@ pub fn append_device_menus(
                 let _ = AppendMenuW(sub, MF_STRING | MF_POPUP, layouts.0 as usize, &hs(&tr("Earbuds battery layout")));
                 icons.set(sub, n as u32, true, crate::ui::glyph::EARBUDS);
             }
-            // The user's own icon overrides the built-in one (#476).
-            let _ = AppendMenuW(sub, MF_STRING, id(ITEM_CUSTOM_ICON), &hs(&tr("Custom icon...")));
-            icons.set(sub, id(ITEM_CUSTOM_ICON) as u32, false, glyph::PICTURE);
-            // Always show the reset entry, so it is easy to find after setting a custom icon; it is
-            // clickable only while an icon of the user's is actually saved.
-            let has_custom = icon_file(settings_key, &d.key).is_some();
-            let _ = AppendMenuW(
-                sub,
-                MF_STRING | if has_custom { MF_ENABLED } else { MF_GRAYED },
-                id(ITEM_RESET_ICON),
-                &hs(&tr("Use the built-in icon")),
-            );
-            icons.set(sub, id(ITEM_RESET_ICON) as u32, false, glyph::RESET);
-            let _ = AppendMenuW(sub, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
             let shown = !hidden.contains(&d.key);
             let check = if shown { MF_CHECKED } else { MF_UNCHECKED };
             let _ = AppendMenuW(sub, MF_STRING | check, id(ITEM_SHOW), &hs(&tr("Show on the taskbar")));
@@ -1163,49 +1623,6 @@ pub fn append_device_menus(
                     icons.set(sub, id(ITEM_UNMERGE) as u32, false, glyph::RESET);
                 }
             }
-            // What hovering the device shows, and what its card holds.
-            if let Ok(hover) = CreatePopupMenu() {
-                let mode = hover_mode(settings_key, &d.key);
-                let check = |on: bool| if on { MF_CHECKED } else { MF_UNCHECKED };
-                for (item, label, m) in [
-                    (ITEM_HOVER_CARD, n_("Card with details"), HoverMode::Card),
-                    (ITEM_HOVER_TIP, n_("Only the name and level (tooltip)"), HoverMode::Tip),
-                    (ITEM_HOVER_OFF, n_("Nothing"), HoverMode::Off),
-                ] {
-                    let _ = AppendMenuW(hover, MF_STRING | check(mode == m), id(item), &hs(&tr(label)));
-                }
-                if !sys {
-                    let _ = AppendMenuW(hover, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
-                }
-                let card = if (matches!(mode, HoverMode::Card | HoverMode::Click) || card_on_click(settings_key, &d.key)) && !only { MF_ENABLED } else { MF_GRAYED };
-                let chart = card_chart(settings_key, &d.key) && !only;
-                let time = card_time(settings_key, &d.key) && !only;
-                if !sys {
-                    let _ = AppendMenuW(hover, MF_STRING | card | check(chart), id(ITEM_CARD_CHART), &hs(&tr("Battery chart on the card")));
-                    let _ = AppendMenuW(hover, MF_STRING | card | check(time), id(ITEM_CARD_TIME), &hs(&tr("Time left on the card")));
-                    icons.set(hover, id(ITEM_CARD_CHART) as u32, false, glyph::STATISTICS);
-                    icons.set(hover, id(ITEM_CARD_TIME) as u32, false, glyph::CLOCK);
-                }
-                MenuIcons::check_or_icon(hover);
-                let n = windows::Win32::UI::WindowsAndMessaging::GetMenuItemCount(Some(sub));
-                let _ = AppendMenuW(sub, MF_STRING | MF_POPUP, hover.0 as usize, &hs(&tr("On hover")));
-                icons.set(sub, n as u32, true, glyph::INFO);
-            }
-            // Separate from "On hover": the card can stay on the mouse *and* open on a click.
-            let card_check = if card_on_click(settings_key, &d.key) { MF_CHECKED } else { MF_UNCHECKED };
-            let _ = AppendMenuW(sub, MF_STRING | card_check, id(ITEM_CARD_ON_CLICK), &hs(&tr("Card on click")));
-            icons.set(sub, id(ITEM_CARD_ON_CLICK) as u32, false, glyph::TOUCH);
-            // Two ways for that clicked card to go away. "On another click" is the default.
-            if let Ok(close) = CreatePopupMenu() {
-                let checked = |on: bool| if on { MF_CHECKED } else { MF_UNCHECKED };
-                let mode = card_dismiss(settings_key, &d.key);
-                let _ = AppendMenuW(close, MF_STRING | checked(mode == CardDismiss::Away), id(ITEM_CARD_DISMISS_AWAY), &hs(&tr("When the mouse leaves the card")));
-                let _ = AppendMenuW(close, MF_STRING | checked(mode == CardDismiss::OutsideClick), id(ITEM_CARD_DISMISS_CLICK), &hs(&tr("When I click elsewhere (like Control Center)")));
-                let n = windows::Win32::UI::WindowsAndMessaging::GetMenuItemCount(Some(sub));
-                let enabled = if card_on_click(settings_key, &d.key) { MF_ENABLED } else { MF_GRAYED };
-                let _ = AppendMenuW(sub, MF_STRING | MF_POPUP | enabled, close.0 as usize, &hs(&tr("Close the card")));
-                icons.set(sub, n as u32, true, glyph::SETTINGS);
-            }
             // No icon here on purpose: ModernMenu draws a check mark for checked items and the
             // item's glyph for unchecked ones. A CHECK glyph would show a tick in both states.
             if !sys {
@@ -1213,9 +1630,6 @@ pub fn append_device_menus(
                 let _ = AppendMenuW(sub, MF_STRING | check, id(ITEM_BATTERY_ONLY), &hs(&tr("Battery only (no history, statistics or forecast)")));
                 icons.set(sub, id(ITEM_BATTERY_ONLY) as u32, false, glyph::STATISTICS);
             }
-            let check = if glow(settings_key, &d.key) { MF_CHECKED } else { MF_UNCHECKED };
-            let _ = AppendMenuW(sub, MF_STRING | check, id(ITEM_GLOW), &hs(&tr("Glowing icon")));
-            icons.set(sub, id(ITEM_GLOW) as u32, false, glyph::GLOW);
             // Phones only: their charging state is often unknown.
             if d.kind == DeviceKind::Phone {
                 let check = if rise_charging(settings_key, &d.key) { MF_CHECKED } else { MF_UNCHECKED };
@@ -1242,6 +1656,57 @@ pub fn append_device_menus(
                 icons.set(sub, id(ITEM_RESET_HISTORY) as u32, false, glyph::DELETE);
             }
 
+            // Options a new device can inherit, in the same order as the save preview.
+            let _ = AppendMenuW(sub, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
+            if let Ok(info) = CreatePopupMenu() {
+                let mode = card_open(settings_key, &d.key);
+                let details = (!sys && !only).then(|| (card_chart(settings_key, &d.key), card_time(settings_key, &d.key)));
+                append_card_choices(info, &id, mode, details, icons);
+                if mode == CardOpen::Click && let Ok(close) = CreatePopupMenu() {
+                    let dismiss = card_dismiss(settings_key, &d.key);
+                    let _ = AppendMenuW(close, MF_STRING | checked(dismiss == CardDismiss::Away), id(ITEM_CARD_DISMISS_AWAY), &hs(&tr("When the mouse leaves the card")));
+                    let _ = AppendMenuW(close, MF_STRING | checked(dismiss == CardDismiss::OutsideClick), id(ITEM_CARD_DISMISS_CLICK), &hs(&tr("When I click elsewhere (like Control Center)")));
+                    let n = windows::Win32::UI::WindowsAndMessaging::GetMenuItemCount(Some(info));
+                    let _ = AppendMenuW(info, MF_STRING | MF_POPUP, close.0 as usize, &hs(&tr("Close the card")));
+                    icons.set(info, n as u32, true, glyph::SETTINGS);
+                }
+                MenuIcons::check_or_icon(info);
+                let n = windows::Win32::UI::WindowsAndMessaging::GetMenuItemCount(Some(sub));
+                let _ = AppendMenuW(sub, MF_STRING | MF_POPUP, info.0 as usize, &hs(&tr(INFORMATION_DISPLAY)));
+                icons.set(sub, n as u32, true, glyph::INFO);
+            }
+            append_icon_colours(sub, &id, icon_color(settings_key, &d.key), brand_rgb(d.vid).is_some(), icons);
+            let check = if glow(settings_key, &d.key) { MF_CHECKED } else { MF_UNCHECKED };
+            let _ = AppendMenuW(sub, MF_STRING | icon_flags | check, id(ITEM_GLOW), &hs(&tr("Glowing icon")));
+            icons.set(sub, id(ITEM_GLOW) as u32, false, glyph::GLOW);
+            if !sys {
+                append_warning_levels(sub, &id, threshold(settings_key, &d.key), icons);
+                let check = if red_icon(settings_key, &d.key) { MF_CHECKED } else { MF_UNCHECKED };
+                let _ = AppendMenuW(sub, MF_STRING | check, id(ITEM_RED_ICON), &hs(&tr("Red icon at the warning level")));
+                icons.set(sub, id(ITEM_RED_ICON) as u32, false, glyph::WARNING);
+                let _ = AppendMenuW(sub, MF_STRING, id(ITEM_BATTERY_ALERTS), &hs(&tr("Battery alerts...")));
+                icons.set(sub, id(ITEM_BATTERY_ALERTS) as u32, false, glyph::BELL);
+                if let Ok(save_to) = CreatePopupMenu() {
+                    let defaults = NewDeviceDefaults::from_device(settings_key, &d.key);
+                    if let Ok(preview) = CreatePopupMenu() {
+                        defaults.append_summary(preview);
+                        let _ = AppendMenuW(save_to, MF_STRING | MF_POPUP, preview.0 as usize, &hs(&tr("Preview")));
+                        icons.set(save_to, 0, true, glyph::VIEW);
+                        let _ = AppendMenuW(save_to, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
+                    }
+                    for (index, profile) in DeviceProfile::ALL.into_iter().enumerate() {
+                        let command = id(ITEM_SAVE_PROFILE_FIRST + index);
+                        let check = if profile.stored(settings_key) == Some(defaults) { MF_CHECKED } else { MF_UNCHECKED };
+                        let _ = AppendMenuW(save_to, MF_STRING | check, command, &hs(&profile.label()));
+                        icons.set(save_to, command as u32, false, profile.glyph());
+                    }
+                    let n = windows::Win32::UI::WindowsAndMessaging::GetMenuItemCount(Some(sub));
+                    let _ = AppendMenuW(sub, MF_STRING | MF_POPUP, save_to.0 as usize, &hs(&tr("Set as defaults for new devices")));
+                    icons.set(sub, n as u32, true, glyph::COPY);
+                    previews[i] = Some(defaults);
+                }
+            }
+
             let n = windows::Win32::UI::WindowsAndMessaging::GetMenuItemCount(Some(menu));
             let label = if hidden.contains(&d.key) {
                 format!("{}  ({state}, {})", d.name, tr("hidden"))
@@ -1257,6 +1722,7 @@ pub fn append_device_menus(
             icons.set(menu, n as u32, true, glyph);
         }
     }
+    previews
 }
 
 /// Decodes a "Join with another connection" command into (device index, target device index).
@@ -1275,6 +1741,7 @@ pub fn decode_menu_id(id: usize) -> Option<(usize, DeviceAction)> {
         ITEM_DASHBOARD => DeviceAction::Dashboard(0),
         ITEM_HISTORY => DeviceAction::Dashboard(1),
         ITEM_STATS => DeviceAction::Dashboard(2),
+        ITEM_SPEED_TEST => DeviceAction::SpeedTest,
         ITEM_RENAME => DeviceAction::Rename,
         ITEM_RESET_NAME => DeviceAction::ResetName,
         ITEM_BATTERY_ALERTS => DeviceAction::BatteryAlerts,
@@ -1288,10 +1755,13 @@ pub fn decode_menu_id(id: usize) -> Option<(usize, DeviceAction)> {
         }
         ITEM_SHOW => DeviceAction::ToggleShown,
         ITEM_KEEP => DeviceAction::ToggleKeep,
-        ITEM_HOVER_CARD => DeviceAction::Hover(HoverMode::Card),
-        ITEM_HOVER_TIP => DeviceAction::Hover(HoverMode::Tip),
-        ITEM_HOVER_OFF => DeviceAction::Hover(HoverMode::Off),
-        ITEM_CARD_ON_CLICK => DeviceAction::ToggleCardOnClick,
+        ITEM_HOVER_CARD => DeviceAction::CardOpen(CardOpen::HoverCard),
+        ITEM_HOVER_TIP => DeviceAction::CardOpen(CardOpen::HoverTip),
+        ITEM_HOVER_OFF => DeviceAction::CardOpen(CardOpen::Nothing),
+        ITEM_CARD_ON_CLICK => DeviceAction::CardOpen(CardOpen::Click),
+        i if (ITEM_SAVE_PROFILE_FIRST..ITEM_SAVE_PROFILE_FIRST + DeviceProfile::ALL.len()).contains(&i) => {
+            DeviceAction::SaveProfile(DeviceProfile::ALL[i - ITEM_SAVE_PROFILE_FIRST])
+        }
         ITEM_CARD_DISMISS_AWAY => DeviceAction::CardDismiss(CardDismiss::Away),
         ITEM_CARD_DISMISS_CLICK => DeviceAction::CardDismiss(CardDismiss::OutsideClick),
         ITEM_CARD_CHART => DeviceAction::ToggleCardChart,
@@ -1304,6 +1774,9 @@ pub fn decode_menu_id(id: usize) -> Option<(usize, DeviceAction)> {
         ITEM_SAME_NAME_PROMPT => DeviceAction::ToggleSameNamePrompt,
         ITEM_CUSTOM_ICON => DeviceAction::CustomIcon,
         ITEM_RESET_ICON => DeviceAction::ResetIcon,
+        ITEM_CARD_BG => DeviceAction::CardBackground,
+        ITEM_RESET_CARD_BG => DeviceAction::ResetCardBackground,
+        i if (ITEM_CARD_BG_DIM..ITEM_CARD_BG_DIM + CARD_BG_DIMS.len()).contains(&i) => DeviceAction::CardBgDim(CARD_BG_DIMS[i - ITEM_CARD_BG_DIM]),
         ITEM_MOVE_BACK => DeviceAction::Move(false),
         ITEM_MOVE_ON => DeviceAction::Move(true),
         ITEM_RESET_HISTORY => DeviceAction::ResetHistory,
@@ -1382,13 +1855,199 @@ mod tests {
     }
 
     #[test]
-    fn card_on_click_does_not_depend_on_hover_mode() {
-        assert!(click_card_enabled(HoverMode::Card, true));
-        assert!(click_card_enabled(HoverMode::Tip, true));
-        assert!(click_card_enabled(HoverMode::Off, true));
-        assert!(!click_card_enabled(HoverMode::Card, false));
-        // The old Hover=3 choice still works for someone upgrading.
-        assert!(click_card_enabled(HoverMode::Click, false));
+    fn effective_card_mode_matches_all_legacy_hover_and_click_combinations() {
+        use CardOpen::*;
+        for (hover, mode) in [(None, HoverCard), (Some(0), HoverCard), (Some(1), HoverTip), (Some(2), Nothing), (Some(3), Click), (Some(99), HoverCard)] {
+            for click in [None, Some(0), Some(1), Some(99)] {
+                assert_eq!(CardOpen::from_legacy(hover, click), if click == Some(1) { Click } else { mode });
+            }
+        }
+    }
+
+    #[test]
+    fn saved_defaults_only_seed_new_or_forgotten_devices() {
+        let sk = format!(r"Software\BatteryHubTest-device-defaults-{}", std::process::id());
+        let initial = NewDeviceDefaults::from_device(&sk, "missing");
+        assert!(register_device(&sk, "before-save", DeviceKind::Mouse, 1, false));
+        assert_eq!(NewDeviceDefaults::from_device(&sk, "before-save"), initial);
+
+        set_dword(&sk, "Hover", "legacy", 3);
+        set_dword(&sk, "Warn5", "legacy", 0);
+        set_dword(&sk, "Order", "order-only", 1);
+        let legacy = NewDeviceDefaults::from_device(&sk, "legacy");
+        let selected = NewDeviceDefaults {
+            open: CardOpen::Click, chart: false, time: true, color: IconColor::Brand, glow: true,
+            threshold: 30, red: true, notify: false, notify_threshold: 10,
+        };
+        assert!(selected.save(&sk, DeviceProfile::Default));
+        assert!(register_device(&sk, "new", DeviceKind::Mouse, 2, false));
+        assert_eq!(NewDeviceDefaults::from_device(&sk, "new"), selected);
+        assert_eq!(icon_rgb(icon_color(&sk, "new"), 0x1532), brand_rgb(0x1532));
+        assert_ne!(icon_rgb(icon_color(&sk, "new"), 0x1532), icon_rgb(icon_color(&sk, "new"), 0x046D));
+        assert_eq!(icon_rgb(icon_color(&sk, "new"), 0xffff), None);
+        assert_eq!(battery_alerts(&sk, "new").vibration, None);
+        assert!(!battery_only(&sk, "new"));
+        assert_eq!(card_dismiss(&sk, "new"), CardDismiss::OutsideClick);
+
+        assert!(register_device(&sk, "legacy", DeviceKind::Mouse, 2, false));
+        assert_eq!(NewDeviceDefaults::from_device(&sk, "legacy"), legacy);
+        set_card_open(&sk, "legacy", CardOpen::Nothing);
+        assert_eq!(card_open(&sk, "legacy"), CardOpen::Nothing);
+        assert!(register_device(&sk, "order-only", DeviceKind::Mouse, 2, false));
+        assert_eq!(NewDeviceDefaults::from_device(&sk, "order-only"), initial);
+        assert!(register_device(&sk, "history-only", DeviceKind::Mouse, 2, true));
+        assert_eq!(NewDeviceDefaults::from_device(&sk, "history-only"), initial);
+
+        let replacement = NewDeviceDefaults { open: CardOpen::HoverTip, color: IconColor::Rgb(20, 30, 40), ..initial };
+        assert!(replacement.save(&sk, DeviceProfile::Default));
+        set_card_chart(&sk, "new", true);
+        assert!(register_device(&sk, "new", DeviceKind::Mouse, 3, false)); // reconnect, including after a restart
+        assert_eq!(NewDeviceDefaults::from_device(&sk, "new"), NewDeviceDefaults { chart: true, ..selected });
+        assert_eq!(NewDeviceDefaults::from_device(&sk, "before-save"), initial);
+
+        let after_expiry = FORGET_SECS + 4;
+        assert!(forget_unseen(&sk, after_expiry).iter().any(|key| key == "new"));
+        assert!(register_device(&sk, "new", DeviceKind::Mouse, after_expiry, false));
+        assert_eq!(NewDeviceDefaults::from_device(&sk, "new"), replacement);
+        forget_device(&sk, "new");
+        assert!(register_device(&sk, "new", DeviceKind::Mouse, after_expiry, false));
+        assert_eq!(NewDeviceDefaults::from_device(&sk, "new"), replacement);
+        inst::delete_tree(HKCU, &sk);
+    }
+
+    #[test]
+    fn device_profiles_follow_the_default_until_saved_and_apply_to_the_matching_kind() {
+        let sk = format!(r"Software\BatteryHubTest-device-profiles-{}", std::process::id());
+        use DeviceProfile::{Default, Headset, Keyboard, Mouse};
+        let built_in = NewDeviceDefaults::built_in();
+        assert_eq!(Mouse.effective(&sk), None);
+        let shared = NewDeviceDefaults { open: CardOpen::HoverTip, glow: true, ..built_in };
+        assert!(shared.save(&sk, Default));
+        for profile in [Default, Mouse, Keyboard, Headset] {
+            assert_eq!(profile.effective(&sk), Some(shared));
+        }
+        let mouse = NewDeviceDefaults { open: CardOpen::Click, threshold: 30, ..built_in };
+        assert!(mouse.save(&sk, Mouse));
+        let headset = NewDeviceDefaults { open: CardOpen::Nothing, ..built_in };
+        assert!(headset.save(&sk, Headset));
+        let next_shared = NewDeviceDefaults { red: true, ..shared };
+        assert!(next_shared.save(&sk, Default));
+        for (key, kind, expected) in [
+            ("mouse", DeviceKind::Mouse, mouse),
+            ("keyboard", DeviceKind::Keyboard, next_shared),
+            ("headset", DeviceKind::Headset, headset),
+            ("buds", DeviceKind::Earbuds, headset),
+            ("other", DeviceKind::Gamepad, next_shared),
+        ] {
+            assert!(register_device(&sk, key, kind, 1, false));
+            assert_eq!(NewDeviceDefaults::from_device(&sk, key), expected);
+        }
+
+        assert!(Mouse.use_default(&sk));
+        assert_eq!(Mouse.effective(&sk), Some(next_shared));
+        assert!(register_device(&sk, "mouse", DeviceKind::Mouse, 2, false));
+        assert_eq!(NewDeviceDefaults::from_device(&sk, "mouse"), mouse);
+        assert!(register_device(&sk, "next-mouse", DeviceKind::Mouse, 2, false));
+        assert_eq!(NewDeviceDefaults::from_device(&sk, "next-mouse"), next_shared);
+        inst::delete_tree(HKCU, &sk);
+    }
+
+    #[test]
+    fn editing_a_category_copies_shared_values_and_only_changes_the_requested_field() {
+        let sk = format!(r"Software\BatteryHubTest-edit-defaults-{}", std::process::id());
+        let default = DeviceProfile::Default;
+        let mouse = DeviceProfile::Mouse;
+        let shared = NewDeviceDefaults { open: CardOpen::HoverTip, color: IconColor::Brand, ..NewDeviceDefaults::built_in() };
+        assert!(shared.save(&sk, default));
+        assert!(mouse.edit(&sk, ProfileAction::Display(CardOpen::HoverTip)));
+        assert!(mouse.stored(&sk).is_none());
+
+        assert!(mouse.edit(&sk, ProfileAction::ToggleGlow));
+        let edited = NewDeviceDefaults { glow: true, ..shared };
+        assert_eq!(mouse.stored(&sk), Some(edited));
+        assert_eq!(default.current(&sk), shared);
+        assert_eq!(DeviceProfile::Keyboard.current(&sk), shared);
+
+        let prefs = crate::alerts::Preferences { notify: false, notify_threshold: 37, vibration: None };
+        assert!(mouse.set_notifications(&sk, prefs));
+        assert_eq!(mouse.current(&sk), NewDeviceDefaults { notify: false, notify_threshold: 37, ..edited });
+        assert!(mouse.edit(&sk, ProfileAction::FollowDefault));
+        assert_eq!(mouse.current(&sk), shared);
+        // Saving the same settings again removes them: the checkmark can be taken off.
+        assert!(mouse.toggle_saved(&sk, edited));
+        assert_eq!(mouse.stored(&sk), Some(edited));
+        assert!(mouse.toggle_saved(&sk, edited));
+        assert_eq!(mouse.stored(&sk), None);
+        assert_eq!(mouse.current(&sk), shared);
+        assert_eq!(decode_profile_menu_id(PROFILE_MENU_BASE + STRIDE + ITEM_GLOW), Some((mouse, ProfileAction::ToggleGlow)));
+        assert_eq!(decode_profile_menu_id(PROFILE_MENU_BASE), None);
+        inst::delete_tree(HKCU, &sk);
+    }
+
+    #[test]
+    fn device_information_menu_keeps_card_fields_available_only_in_detailed_modes() {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{DestroyMenu, GetMenuItemCount, GetMenuItemID, GetMenuState, GetSubMenu, MF_BYCOMMAND};
+
+        let sk = format!(r"Software\BatteryHubTest-card-menu-{}", std::process::id());
+        let device = DeviceStatus { key: "mouse".into(), kind: DeviceKind::Mouse, ..Default::default() };
+        assert!(set_card_chart(&sk, &device.key, false));
+        assert!(set_card_time(&sk, &device.key, true));
+        for (mode, only) in [
+            (CardOpen::HoverCard, false), (CardOpen::HoverTip, false), (CardOpen::Nothing, false),
+            (CardOpen::Click, true), (CardOpen::Click, false),
+        ] {
+            assert!(set_card_open(&sk, &device.key, mode));
+            assert!(set_battery_only(&sk, &device.key, only));
+            let mut icons = MenuIcons::new(HWND::default(), false);
+            unsafe {
+                let root = CreatePopupMenu().unwrap();
+                let previews = append_device_menus(
+                    root, std::slice::from_ref(&device), &[], &sk, &HashSet::new(), &HashSet::new(),
+                    false, TemperatureUnit::Celsius, &mut icons,
+                );
+                let device_menu = GetSubMenu(root, 0);
+                let group = GetMenuItemCount(Some(device_menu)) - 7;
+                let id = |item| (MENU_BASE + item) as u32;
+                let preview = GetSubMenu(device_menu, group + 6);
+                assert_eq!(GetMenuItemCount(Some(preview)), 6);
+                assert_eq!(GetMenuItemCount(Some(GetSubMenu(preview, 0))), 9);
+                for (index, profile) in DeviceProfile::ALL.into_iter().enumerate() {
+                    let command = GetMenuItemID(preview, 2 + index as i32);
+                    assert_eq!(command, id(ITEM_SAVE_PROFILE_FIRST + index));
+                    assert_eq!(decode_menu_id(command as usize), Some((0, DeviceAction::SaveProfile(profile))));
+                }
+                assert_eq!(previews[0], Some(NewDeviceDefaults::from_device(&sk, &device.key)));
+                let info = GetSubMenu(device_menu, group);
+                let hover = GetSubMenu(info, 0);
+                let state = |menu, item| GetMenuState(menu, id(item), MF_BYCOMMAND);
+                assert_ne!(info, HMENU::default());
+                assert_ne!(hover, HMENU::default());
+                for (choice_menu, item, choice) in [
+                    (hover, ITEM_HOVER_CARD, CardOpen::HoverCard), (hover, ITEM_HOVER_TIP, CardOpen::HoverTip),
+                    (info, ITEM_CARD_ON_CLICK, CardOpen::Click), (info, ITEM_HOVER_OFF, CardOpen::Nothing),
+                ] {
+                    let flags = state(choice_menu, item);
+                    assert_ne!(flags, u32::MAX);
+                    assert_eq!(flags & MF_CHECKED.0 != 0, choice == mode);
+                }
+                for (item, checked) in [(ITEM_CARD_CHART, false), (ITEM_CARD_TIME, true)] {
+                    let flags = state(info, item);
+                    if mode.details() && !only {
+                        assert_ne!(flags, u32::MAX);
+                        assert_eq!(flags & MF_CHECKED.0 != 0, checked);
+                    } else {
+                        assert_eq!(flags, u32::MAX);
+                    }
+                }
+                let close = GetSubMenu(info, GetMenuItemCount(Some(info)) - 1);
+                assert_eq!(close != HMENU::default(), mode == CardOpen::Click);
+                DestroyMenu(root).unwrap();
+            }
+        }
+        assert!(!card_chart(&sk, &device.key));
+        assert!(card_time(&sk, &device.key));
+        inst::delete_tree(HKCU, &sk);
     }
 
     #[test]
@@ -1441,23 +2100,27 @@ mod tests {
                 assert_eq!(decode_menu_id(MENU_BASE + dev * STRIDE + ITEM_THRESHOLD + j), Some((dev, DeviceAction::Threshold(*t))));
             }
             assert_eq!(decode_menu_id(MENU_BASE + dev * STRIDE + ITEM_RENAME), Some((dev, DeviceAction::Rename)));
+        assert_eq!(decode_menu_id(MENU_BASE + dev * STRIDE + ITEM_CARD_BG), Some((dev, DeviceAction::CardBackground)));
+        assert_eq!(decode_menu_id(MENU_BASE + dev * STRIDE + ITEM_RESET_CARD_BG), Some((dev, DeviceAction::ResetCardBackground)));
+        assert_eq!(decode_menu_id(MENU_BASE + dev * STRIDE + ITEM_CARD_BG_DIM + 1), Some((dev, DeviceAction::CardBgDim(CARD_BG_DIMS[1]))));
             assert_eq!(decode_menu_id(MENU_BASE + dev * STRIDE + ITEM_STATS), Some((dev, DeviceAction::Dashboard(2))));
             assert_eq!(decode_menu_id(MENU_BASE + dev * STRIDE + ITEM_SHOW), Some((dev, DeviceAction::ToggleShown)));
             assert_eq!(decode_menu_id(MENU_BASE + dev * STRIDE + ITEM_BATTERY_ALERTS), Some((dev, DeviceAction::BatteryAlerts)));
         }
         assert_eq!(decode_menu_id(3), None);
-        assert_eq!(decode_menu_id(MENU_BASE + 2 * STRIDE + ITEM_HOVER_TIP), Some((2, DeviceAction::Hover(HoverMode::Tip))));
-        assert_eq!(decode_menu_id(MENU_BASE + 2 * STRIDE + ITEM_CARD_ON_CLICK), Some((2, DeviceAction::ToggleCardOnClick)));
+        assert_eq!(decode_menu_id(MENU_BASE + 2 * STRIDE + ITEM_HOVER_TIP), Some((2, DeviceAction::CardOpen(CardOpen::HoverTip))));
+        assert_eq!(decode_menu_id(MENU_BASE + 2 * STRIDE + ITEM_CARD_ON_CLICK), Some((2, DeviceAction::CardOpen(CardOpen::Click))));
         assert_eq!(decode_menu_id(MENU_BASE + ITEM_CARD_DISMISS_AWAY), Some((0, DeviceAction::CardDismiss(CardDismiss::Away))));
         assert_eq!(decode_menu_id(MENU_BASE + 2 * STRIDE + ITEM_CARD_DISMISS_CLICK), Some((2, DeviceAction::CardDismiss(CardDismiss::OutsideClick))));
         assert_eq!(decode_menu_id(MENU_BASE + STRIDE + ITEM_BATTERY_ONLY), Some((1, DeviceAction::ToggleBatteryOnly)));
         assert_eq!(decode_menu_id(MENU_BASE + ITEM_RED_ICON), Some((0, DeviceAction::ToggleRedIcon)));
         assert_eq!(decode_menu_id(MENU_BASE + STRIDE + ITEM_BUDS + 3), Some((1, DeviceAction::Buds(BudsStyle::Lines))));
-        assert_eq!(decode_menu_id(MENU_BASE + ITEM_THRESHOLD + THRESHOLDS.len()), None);
+        assert_eq!(decode_menu_id(MENU_BASE + ITEM_SAVE_PROFILE_FIRST + DeviceProfile::ALL.len()), None);
         assert_eq!(decode_menu_id(MENU_BASE + ITEM_UNMERGE), Some((0, DeviceAction::Unmerge)));
         assert_eq!(decode_menu_id(MENU_BASE + ITEM_SAME_NAME_PROMPT), Some((0, DeviceAction::ToggleSameNamePrompt)));
         assert_eq!(decode_menu_id(MENU_BASE + STRIDE + ITEM_CUSTOM_ICON), Some((1, DeviceAction::CustomIcon)));
         assert_eq!(decode_menu_id(MENU_BASE + STRIDE + ITEM_RESET_ICON), Some((1, DeviceAction::ResetIcon)));
+        assert_eq!(decode_menu_id(MENU_BASE + 2 * STRIDE + ITEM_SPEED_TEST), Some((2, DeviceAction::SpeedTest)));
     }
 
     #[test]
@@ -1477,6 +2140,59 @@ mod tests {
         assert_eq!(resolve_merged(&map, "a"), "c");
         assert_eq!(resolve_merged(&map, "c"), "c");
         assert_eq!(resolve_merged(&map, "x"), "x"); // a cycle does not loop forever
+    }
+
+    #[test]
+    fn joining_preserves_an_explicit_zero_on_the_kept_connection() {
+        let key = format!(r"Software\BatteryHubTest-join-zero-{}", std::process::id());
+        assert!(set_card_chart(&key, "receiver", false));
+        assert!(set_card_chart(&key, "cable", true));
+        move_device_settings(&key, "cable", "receiver");
+        assert!(set_merged(&key, "cable", "receiver"));
+        let while_joined = card_chart(&key, "receiver");
+        assert!(clear_merged(&key, "cable"));
+        restore_device_settings(&key, "cable", "receiver");
+        let after_separation = (card_chart(&key, "receiver"), card_chart(&key, "cable"));
+        assert!(inst::delete_tree(HKCU, &key));
+        assert!(!while_joined);
+        assert_eq!(after_separation, (false, true));
+    }
+
+    #[test]
+    fn keeping_a_device_also_keeps_its_joined_connections_until_unpinned() {
+        let key = format!(r"Software\BatteryHubTest-keep-joined-{}", std::process::id());
+        let devices = ["receiver", "cable", "bluetooth"].map(String::from);
+        assert!(mark_seen(&key, &devices, 100));
+        for member in &devices[1..] {
+            move_device_settings(&key, member, "receiver");
+            assert!(set_merged(&key, member, "receiver"));
+        }
+        assert!(set_kept(&key, "receiver", true));
+        let now = 101 + FORGET_SECS;
+        let forgotten_while_kept = forget_unseen(&key, now);
+        let aliases = merged_targets(&key);
+        assert!(set_kept(&key, "receiver", false));
+        let forgotten_after_unpin: HashSet<_> = forget_unseen(&key, now + 1).into_iter().collect();
+        assert!(inst::delete_tree(HKCU, &key));
+        assert!(forgotten_while_kept.is_empty());
+        assert_eq!(aliases.len(), 2);
+        assert_eq!(forgotten_after_unpin, devices.into_iter().collect());
+    }
+
+    #[test]
+    fn forgetting_a_joined_device_by_an_old_connection_key_forgets_the_group() {
+        let key = format!(r"Software\BatteryHubTest-forget-joined-{}", std::process::id());
+        for connection in ["cable", "receiver", "bluetooth", "cable-extra"] {
+            assert!(set_known(&key, connection, connection));
+        }
+        assert!(set_merged(&key, "cable", "receiver"));
+        assert!(set_merged(&key, "bluetooth", "receiver"));
+        forget_device(&key, "cable");
+        let remaining = known(&key);
+        let aliases = merged_targets(&key);
+        assert!(inst::delete_tree(HKCU, &key));
+        assert_eq!(remaining, [("cable-extra".into(), "cable-extra".into())]);
+        assert!(aliases.is_empty());
     }
 
     #[test]

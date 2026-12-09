@@ -350,6 +350,11 @@ impl HidDev {
         if !self.write(data) {
             return None;
         }
+        self.listen(timeout_ms, parse)
+    }
+
+    /// Waits for a matching input report without sending a request.
+    pub(crate) fn listen<T>(&self, timeout_ms: u64, parse: impl Fn(&[u8]) -> Option<T>) -> Option<T> {
         read_matching_report(timeout_ms, |ms| self.read(ms), parse)
     }
 

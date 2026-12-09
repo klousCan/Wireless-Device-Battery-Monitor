@@ -9,6 +9,10 @@
 //!   request  04 72 00 1A 03 00 00 55 ...      bytes 1..2 = sum of bytes 3.. (LE)
 //!   reply    04 .. .. 1A .. .. .. .. LL CH    LL = level %, CH non-zero while charging
 //!
+//! The receiver 38EE:0024 (an Akko 8K mouse, Discord request) takes the same read with the request
+//! `04 00 00 1A 06` and answers 95 % and 83 % in the two USBPcap captures of its owner (the levels it
+//! wrote down); it has the same FF1C:0092 collection.
+//!
 //! Only this status read is sent. Not confirmed on hardware here.
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
 use crate::hid::HidDev;
@@ -19,7 +23,9 @@ const LEN: usize = 64;
 const REPLY_MS: u64 = 500;
 const REQUEST: [u8; 8] = [0x04, 0x72, 0x00, 0x1A, 0x03, 0x00, 0x00, 0x55];
 
-const MICE: [(u16, &str); 2] = [(0x000C, "Akko V9 Dash Pro"), (0x000F, "Akko 8K mouse")];
+const REQUEST_0024: [u8; 5] = [0x04, 0x00, 0x00, 0x1A, 0x06];
+
+const MICE: [(u16, &str, &[u8]); 3] = [(0x000C, "Akko V9 Dash Pro", &REQUEST), (0x000F, "Akko 8K mouse", &REQUEST), (0x0024, "Akko 8K mouse", &REQUEST_0024)];
 
 /// (level, charging) from a status reply (report id included). 0 is refused: the request read back
 /// has it.
@@ -28,7 +34,7 @@ pub fn parse(r: &[u8]) -> Option<(i32, bool)> {
 }
 
 pub fn poll(ctx: &mut PollContext) {
-    for (pid, name) in MICE {
+    for (pid, name, request) in MICE {
         if ctx.is_claimed(VID, pid) {
             continue;
         }
@@ -43,7 +49,7 @@ pub fn poll(ctx: &mut PollContext) {
             grace_sec: 1800,
             ..Default::default()
         };
-        let s = match (0..2).find_map(|_| d.ask(&REQUEST, REPLY_MS, parse)) {
+        let s = match (0..2).find_map(|_| d.ask(request, REPLY_MS, parse)) {
             Some((percent, charging)) => DeviceStatus { percent, charging, ..base },
             None => DeviceStatus { connected: false, ..base },
         };
@@ -60,6 +66,9 @@ mod tests {
         let sum: u32 = REQUEST[3..].iter().map(|&b| b as u32).sum();
         assert_eq!(REQUEST[1..3], (sum as u16).to_le_bytes());
         assert_eq!(parse(&[4, 0, 0, 0x1A, 0, 0, 0, 0, 87, 0]), Some((87, false)));
+        // 38EE:0024, the two captures: 0x5F (95 %) and 0x53 (83 %) at byte 8.
+        assert_eq!(parse(&[4, 0, 0, 0x1A, 0, 0, 0, 0, 0x5F, 0, 0, 0]), Some((95, false)));
+        assert_eq!(parse(&[4, 0, 0, 0x1A, 0, 0, 0, 0, 0x53, 0, 0, 0]), Some((83, false)));
         assert_eq!(parse(&[4, 0, 0, 0x1A, 0, 0, 0, 0, 40, 1]), Some((40, true)));
         assert_eq!(parse(&[4, 0x72, 0, 0x1A, 3, 0, 0, 0x55, 0, 0]), None); // the request read back
         assert_eq!(parse(&[4, 0, 0, 0x1B, 0, 0, 0, 0, 87, 0]), None);

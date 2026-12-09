@@ -143,7 +143,8 @@ pub struct HidReceiver {
     pub only_receiver: bool,
 }
 
-/// The DPI stages a mouse keeps on board (Razer: five), and which one is in use. The stage's
+/// The DPI chips of a mouse: Razer's on-board stages (five); for Logitech a few preset values and the
+/// one in use (token 0). Razer's stages: and which one is in use. The stage's
 /// token is what the mouse identifies the stage by, so a stage can be switched by writing the
 /// table back with another token active.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -174,6 +175,8 @@ pub struct DeviceStatus {
     pub percent: i32,
     /// Unix time of the last battery reading, when its source supplied a known measurement time.
     pub measured_at: Option<u64>,
+    /// The visible level is cached while waiting for another passive report.
+    pub awaiting_report: bool,
     /// Extra breakdown, e.g. "L 80%, R 75%, case 40%".
     pub detail: String,
     /// Earbuds that report each bud: their levels (`percent` is the lower one in use).
@@ -195,6 +198,8 @@ pub struct DeviceStatus {
     pub temp: Option<i32>,
     /// Keep showing the last value this long if the device stops answering.
     pub grace_sec: u32,
+    /// A silent poll keeps the last reading and allows a quick retry instead of inferring sleep.
+    pub retry_on_silent_read: bool,
     pub vid: u16,
     /// The USB / HID product (vid, pid) the device is read through - its receiver, cable or BT HID
     /// link - or None when it is not read over HID (Bluetooth properties, BLE broadcasts, XInput).
@@ -216,6 +221,7 @@ impl Default for DeviceStatus {
             kind: DeviceKind::Other,
             percent: -1,
             measured_at: None,
+            awaiting_report: false,
             detail: String::new(),
             buds: None,
             level_text: String::new(),
@@ -228,6 +234,7 @@ impl Default for DeviceStatus {
             millivolts: 0,
             temp: None,
             grace_sec: 0,
+            retry_on_silent_read: false,
             vid: 0,
             hw: None,
             receiver: None,
@@ -237,9 +244,15 @@ impl Default for DeviceStatus {
     }
 }
 
+pub const AWAITING_REPORT_LABEL: &str = n_("Battery reading not updated");
+
 impl DeviceStatus {
+    pub fn has_live_state(&self) -> bool {
+        self.connected && !self.asleep && !self.awaiting_report
+    }
+
     pub(crate) fn stamp_measurement(&mut self) {
-        if self.connected && !self.asleep && (0..=100).contains(&self.percent) {
+        if self.has_live_state() && (0..=100).contains(&self.percent) {
             self.measured_at.get_or_insert_with(crate::history::now_secs);
         }
     }
@@ -255,6 +268,9 @@ impl DeviceStatus {
     pub fn status_text(&self) -> String {
         if !self.connected {
             return crate::i18n::tr("disconnected");
+        }
+        if self.awaiting_report {
+            return format!("{} ({})", self.level(), crate::i18n::tr(AWAITING_REPORT_LABEL));
         }
         let mut t = if self.percent >= 0 {
             format!("{}%", self.percent)
@@ -276,16 +292,16 @@ impl DeviceStatus {
 
     /// On power and fully charged: reported as full, or charging at 100%.
     pub fn is_full(&self) -> bool {
-        self.connected && (self.full || (self.charging && self.percent >= 100))
+        self.connected && !self.awaiting_report && (self.full || (self.charging && self.percent >= 100))
     }
 
     /// Charging (on power, not yet full).
     pub fn is_charging(&self) -> bool {
-        self.connected && self.charging && !self.is_full()
+        self.connected && !self.awaiting_report && self.charging && !self.is_full()
     }
 
     pub fn is_charging_estimated(&self) -> bool {
-        self.charging_estimated && self.connected && !self.asleep && !self.charging && !self.full
+        self.charging_estimated && self.has_live_state() && !self.charging && !self.full
     }
 
     /// Use the same battery indicator for inferred and reported charging.
@@ -331,12 +347,14 @@ impl DeviceStatus {
     pub fn charge_text(&self) -> String {
         let state = if !self.connected {
             n_("disconnected")
+        } else if self.awaiting_report {
+            AWAITING_REPORT_LABEL
+        } else if self.asleep {
+            n_("asleep, last known level")
         } else if self.shows_full() {
             n_("fully charged")
         } else if self.charging || self.is_charging_estimated() {
             n_("charging")
-        } else if self.asleep {
-            n_("asleep, last known level")
         } else {
             n_("on battery")
         };
@@ -621,11 +639,18 @@ pub fn poll_hardware(ids: &[(u16, u16)]) -> Vec<DeviceStatus> {
     drivers::moondrop::poll(&mut ctx);
     drivers::poly::poll(&mut ctx);
     drivers::alienware::poll(&mut ctx);
+    drivers::aw610m::poll(&mut ctx);
+    drivers::xiaomi_mouse::poll(&mut ctx);
     drivers::turtle_beach::poll(&mut ctx);
     drivers::crociris::poll(&mut ctx);
     drivers::darkrim::poll(&mut ctx);
     drivers::cherry::poll(&mut ctx);
+    drivers::cherry_m50::poll(&mut ctx);
+    drivers::rainy75v2::poll(&mut ctx);
+    drivers::aula_sc580::poll(&mut ctx);
+    drivers::aula_sc580se::poll(&mut ctx);
     drivers::beitong::poll(&mut ctx);
+    drivers::bigbigwon::poll(&mut ctx);
     drivers::finalmouse::poll(&mut ctx);
     drivers::maono::poll(&mut ctx);
     drivers::pressplay::poll(&mut ctx);
@@ -633,9 +658,13 @@ pub fn poll_hardware(ids: &[(u16, u16)]) -> Vec<DeviceStatus> {
     drivers::vgn_hub::poll(&mut ctx);
     drivers::blackshark_v2hs::poll(&mut ctx);
     drivers::atk_zero::poll(&mut ctx);
+    drivers::mad_g::poll(&mut ctx);
     drivers::compx::poll(&mut ctx);
     drivers::compx_extra::poll(&mut ctx);
     drivers::aula_mouse::poll(&mut ctx);
+    drivers::waizowl_ogm::poll(&mut ctx);
+    drivers::sxs_w910::poll(&mut ctx);
+    drivers::ulanzi::poll(&mut ctx);
     drivers::mchose_modern::poll(&mut ctx);
     drivers::ajazz_aj139::poll(&mut ctx);
     drivers::hyperx_core::poll(&mut ctx);
@@ -654,6 +683,7 @@ pub fn poll_hardware(ids: &[(u16, u16)]) -> Vec<DeviceStatus> {
     drivers::rawm::poll(&mut ctx);
     drivers::rapoo::poll_quick(&mut ctx); // short listen; the full read waits for report 07, and the VT3SE is asked briefly
     drivers::rapoo_v700::poll_quick(&mut ctx);
+    drivers::leobog_gm5_se::poll_quick(&mut ctx);
     drivers::ninjutso::poll(&mut ctx);
     drivers::jabra::poll(&mut ctx);
     drivers::jbl_quantum800::poll(&mut ctx);
@@ -869,11 +899,18 @@ fn poll_with(colls: Vec<HidColl>) -> Vec<DeviceStatus> {
     drivers::moondrop::poll(&mut ctx);
     drivers::poly::poll(&mut ctx);
     drivers::alienware::poll(&mut ctx);
+    drivers::aw610m::poll(&mut ctx);
+    drivers::xiaomi_mouse::poll(&mut ctx);
     drivers::turtle_beach::poll(&mut ctx);
     drivers::crociris::poll(&mut ctx);
     drivers::darkrim::poll(&mut ctx);
     drivers::cherry::poll(&mut ctx);
+    drivers::cherry_m50::poll(&mut ctx);
+    drivers::rainy75v2::poll(&mut ctx);
+    drivers::aula_sc580::poll(&mut ctx);
+    drivers::aula_sc580se::poll(&mut ctx);
     drivers::beitong::poll(&mut ctx);
+    drivers::bigbigwon::poll(&mut ctx);
     drivers::finalmouse::poll(&mut ctx);
     drivers::maono::poll(&mut ctx);
     drivers::pressplay::poll(&mut ctx);
@@ -881,9 +918,13 @@ fn poll_with(colls: Vec<HidColl>) -> Vec<DeviceStatus> {
     drivers::vgn_hub::poll(&mut ctx);
     drivers::blackshark_v2hs::poll(&mut ctx);
     drivers::atk_zero::poll(&mut ctx);
+    drivers::mad_g::poll(&mut ctx);
     drivers::compx::poll(&mut ctx);
     drivers::compx_extra::poll(&mut ctx);
     drivers::aula_mouse::poll(&mut ctx);
+    drivers::waizowl_ogm::poll(&mut ctx);
+    drivers::sxs_w910::poll(&mut ctx);
+    drivers::ulanzi::poll(&mut ctx);
     drivers::mchose_modern::poll(&mut ctx);
     drivers::ajazz_aj139::poll(&mut ctx);
     drivers::hyperx_core::poll(&mut ctx);
@@ -902,6 +943,7 @@ fn poll_with(colls: Vec<HidColl>) -> Vec<DeviceStatus> {
     drivers::rawm::poll(&mut ctx);
     drivers::rapoo::poll(&mut ctx);
     drivers::rapoo_v700::poll(&mut ctx);
+    drivers::leobog_gm5_se::poll(&mut ctx);
     drivers::ninjutso::poll(&mut ctx);
     drivers::jabra::poll(&mut ctx);
     drivers::jbl_quantum800::poll(&mut ctx);
@@ -961,6 +1003,7 @@ fn poll_with(colls: Vec<HidColl>) -> Vec<DeviceStatus> {
     drivers::bt_link::poll(&mut ctx);
     drivers::gamesir_ble::poll(&mut ctx);
     drivers::armorx::poll(&mut ctx);
+    drivers::beoplay_portal::poll(&mut ctx);
     drivers::airpods::poll(&mut ctx);
     drivers::bluecaster::poll(&mut ctx);
     drivers::bluetooth::poll(&mut ctx);
@@ -1090,6 +1133,14 @@ mod missing_tests {
     fn one_missed_answer_keeps_the_value_briefly() {
         assert_eq!(missing_device(RX, true, 0, 60, 150), Missing::Keep);
         assert_eq!(missing_device(RX, true, 0, 151, 150), Missing::Remove);
+    }
+
+    #[test]
+    fn sleeping_device_menu_labels_cached_charging_and_full_readings() {
+        for (percent, charging, full) in [(65, true, false), (100, false, true)] {
+            let status = DeviceStatus { percent, asleep: true, charging, full, ..Default::default() };
+            assert_eq!(status.charge_text(), format!("{percent}%, {}", crate::i18n::tr("asleep, last known level")));
+        }
     }
 
     #[test]

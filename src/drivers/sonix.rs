@@ -21,6 +21,9 @@
 //!   request  AA 10 18 00 ...
 //!   reply    55 10 18 00 00 ... [25] = level %, [26] = 1 full on the cable, 2 charging
 //!
+//! It is asked the same way on 05AC:024F: a USB capture of the maker's software with a GANSS
+//! GS3104T-PRO shows `AA 10 18` on that collection answered with 77 % (#968).
+//!
 //! That is the first third of the vendors' 56-byte transfer. All of it is sent, as BatteryMonitor
 //! does (github.com/JKWTCN/BatteryMonitor, MIT, AulaHidProvider.cpp, tested there on an F87 Pro V2):
 //! `AA 10 18 18`, then `AA 10 08 30 00 00 01` (the last one flagged). It is also asked when 20 01
@@ -86,9 +89,9 @@ const DONGLES: [(u16, u16, i32); 40] = [
 const LEN: usize = 32;
 const REPLY_MS: u64 = 800;
 /// Only this receiver also gets the second read below.
-const INFO_DONGLE: (u16, u16) = (0x0C45, 0xFEFE);
+const INFO_DONGLES: [(u16, u16); 2] = [(0x0C45, 0xFEFE), (0x05AC, 0x024F)];
 /// The second read has answered since the start.
-static INFO_ANSWERS: AtomicBool = AtomicBool::new(false);
+static INFO_ANSWERS: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
 
 /// The output report, report id 0 first.
 pub fn request() -> [u8; LEN + 1] {
@@ -150,18 +153,16 @@ fn read_info(d: &HidDev) -> Option<(u8, bool)> {
 /// `(level, charging)`; level 0 = keyboard off, out of range or not in 2.4G mode.
 fn read(c: &HidColl) -> Option<(u8, bool)> {
     let d = HidDev::open(c)?;
-    let info = (c.vid, c.pid) == INFO_DONGLE;
-    if info && INFO_ANSWERS.load(Ordering::Relaxed) {
+    let info = INFO_DONGLES.iter().position(|&d| d == (c.vid, c.pid));
+    if info.is_some_and(|i| INFO_ANSWERS[i].load(Ordering::Relaxed)) {
         return read_info(&d);
     }
     // The first request can go unanswered while the 2.4 GHz link wakes up.
     let basic = query(&d).or_else(|| query(&d)).map(|level| (level, false));
-    if !info || basic.is_some_and(|b| b.0 > 0) {
-        return basic;
-    }
+    let Some(i) = info.filter(|_| !basic.is_some_and(|b| b.0 > 0)) else { return basic };
     let second = read_info(&d);
     if second.is_some() {
-        INFO_ANSWERS.store(true, Ordering::Relaxed);
+        INFO_ANSWERS[i].store(true, Ordering::Relaxed);
     }
     second.or(basic)
 }
@@ -262,6 +263,9 @@ mod tests {
         r[..3].copy_from_slice(&[0x55, 0x10, 0x18]);
         r[25] = 0x27; // the IO Type 84 Pro owner's 39 %
         assert_eq!(parse_info(&r), Some((39, false)));
+        // The GANSS GS3104T-PRO's reply on 05AC:024F (#968): 77 %.
+        let ganss = [0x55, 0x10, 0x18, 0, 0, 0, 0, 0, 0x40, 0, 0, 0x0C, 0xAC, 0x05, 0x4F, 0x02, 0x08, 0x01, 0xFF, 0xFF, 0x06, 0, 0x01, 0, 0x02, 0x4D, 0, 0, 0, 0, 0, 0];
+        assert_eq!(parse_info(&ganss), Some((77, false)));
         r[26] = 2;
         assert_eq!(parse_info(&r), Some((39, true)));
         r[25] = 0;

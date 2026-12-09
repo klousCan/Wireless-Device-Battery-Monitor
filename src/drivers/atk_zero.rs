@@ -16,7 +16,11 @@ use crate::util::Deadline;
 
 const VID: u16 = 0x373B;
 /// The cable first: while charging it has the fresh reading.
-const ZERO: [u16; 3] = [0x1154, 0x124F, 0x1155];
+const ZERO: [u16; 5] = [0x1154, 0x124F, 0x1155, ZERO_M1, ZERO_PHANTOM];
+/// "Wireless mouse 8k dongle-M1": the same frames, read by its owner (#1149); a mouse of its own.
+const ZERO_M1: u16 = 0x12F5;
+/// ATK Phantom Ultimate: reported with the dongle-M1's collections (Discord); unconfirmed.
+const ZERO_PHANTOM: u16 = 0x12CD;
 const ZERO_CABLE: u16 = 0x1154;
 /// The 8K Nano dongle and the 1K / 8K dongles ATK's web driver reads the same way (battery-hub,
 /// atk-holtek.js; 10F0 / 10F1 not tried on hardware).
@@ -54,7 +58,11 @@ fn poll_zero(ctx: &mut PollContext) {
             continue;
         }
         ctx.claim(VID, pid); // keep CompX frames off this collection, also while asleep
-        let key = "atkzero:1154";
+        let (key, name) = match pid {
+            ZERO_M1 => ("atkzero:12f5", "ATK 8K mouse"),
+            ZERO_PHANTOM => ("atkzero:12cd", "ATK Phantom Ultimate"),
+            _ => ("atkzero:1154", "ATK Zero"),
+        };
         if ctx.out.iter().any(|o| o.key == key) {
             continue;
         }
@@ -68,7 +76,7 @@ fn poll_zero(ctx: &mut PollContext) {
         let Some((percent, charging)) = found else { continue };
         ctx.push(DeviceStatus {
             key: key.into(),
-            name: "ATK Zero".into(),
+            name: name.into(),
             kind: DeviceKind::Mouse,
             via: if cable { "USB cable" } else { "2.4 GHz receiver" }.into(),
             vid: VID,
@@ -135,6 +143,9 @@ mod tests {
         assert_eq!(zero_request(LEVEL, true)[..8], [0x08, 0x7D, 0x72, 0x02, 0x00, 0x00, 0x07, 0x01]);
         assert_eq!(zero_request(LEVEL, false)[5], 0x01);
         assert_eq!(zero_parse(&[0x08, 0x72, 0x00, 0, 0, 0x07, 0x01, 64], LEVEL), Some(64));
+        // #1149, 373B:12F5: the ACK is passed over, the reply gives 96 %.
+        assert_eq!(zero_parse(&[0x08, 0x72, 0x02, 0, 0, 0, 0, 0], LEVEL), None);
+        assert_eq!(zero_parse(&[0x08, 0x72, 0x00, 0x03, 0x00, 0x07, 0x01, 0x60], LEVEL), Some(96));
         assert_eq!(zero_parse(&[0x08, 0x72, 0xFF, 0, 0, 0x07, 0x01, 64], LEVEL), None); // error
         assert_eq!(zero_parse(&zero_request(LEVEL, false), LEVEL), None); // the request read back
     }

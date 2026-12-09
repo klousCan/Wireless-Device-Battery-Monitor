@@ -7,6 +7,8 @@
 //!
 //!   request  0E A5 CC 01 01 00 ...     CC = command, 01 = read, 01 = reply length
 //!   reply    [0E] A5 CC 03 01 NN VV    after about 100 ms
+//!            [0E] A5 CC 01 NN VV       the NP-01S V3 on the 8K receiver (a capture of the Control
+//!                                      Center; VV is 0 while the request is only read back)
 //!   CC 0B    battery in steps of 5 %
 //!   CC 10    non-zero while charging
 //!
@@ -32,15 +34,22 @@ fn request(cmd: u8) -> [u8; 5] {
 /// The value byte of the reply to `cmd`, with or without the leading report id.
 fn parse(r: &[u8], cmd: u8) -> Option<u8> {
     let r = r.strip_prefix(&[REPORT]).unwrap_or(r);
-    (r.len() >= 6 && r[..4] == [0xA5, cmd, 0x03, 0x01] && r[4] >= 1).then(|| r[5])
+    if r.len() >= 6 && r[..4] == [0xA5, cmd, 0x03, 0x01] {
+        return (r[4] >= 1).then(|| r[5]);
+    }
+    // The short form: a value of 0 cannot be told from the request read back.
+    (r.len() >= 5 && r[..3] == [0xA5, cmd, 0x01] && r[3] >= 1 && r[4] != 0).then(|| r[4])
 }
 
 fn ask(d: &HidDev, cmd: u8) -> Option<u8> {
     if !d.set_feature(&request(cmd)) {
         return None;
     }
-    sleep_ms(PAUSE_MS);
-    parse(&d.get_feature(REPORT)?, cmd)
+    // Two VAXEE 8K owners see nothing with a single read after 100 ms: look a few more times.
+    (0..6).find_map(|_| {
+        sleep_ms(PAUSE_MS);
+        parse(&d.get_feature(REPORT)?, cmd)
+    })
 }
 
 /// (level, charging). A level of 0 counts as no mouse linked, not as an empty battery.
@@ -89,5 +98,7 @@ mod tests {
         assert_eq!(parse(&request(CMD_BATTERY), CMD_BATTERY), None); // the request read back
         assert_eq!(parse(&[0x0E, 0xA5, 0x10, 0x03, 0x01, 0x01, 1], CMD_BATTERY), None); // another command
         assert_eq!(parse(&[0x0E, 0xA5, 0x0B, 0x03, 0x01, 0x00, 17], CMD_BATTERY), None); // no data
+        // NP-01S V3 on 3057:2002, from its owner's capture: 50 %.
+        assert_eq!(parse(&[0x0E, 0xA5, 0x0B, 0x01, 0x01, 0x0A, 0, 0], CMD_BATTERY), Some(10));
     }
 }

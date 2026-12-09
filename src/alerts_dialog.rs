@@ -43,9 +43,10 @@ const FIELDS: [&str; 6] = [
 
 type Preview<'a> = dyn Fn(Pattern) -> Result<Receiver<PlaybackResult>, PlaybackError> + 'a;
 
+type SavePreferences<'a> = dyn Fn(Preferences) -> bool + 'a;
+
 struct State<'a> {
-    key: &'a str,
-    settings_key: &'a str,
+    save: &'a SavePreferences<'a>,
     prefs: Preferences,
     product: Option<Product>,
     preview: &'a Preview<'a>,
@@ -80,11 +81,27 @@ impl Drop for State<'_> {
 
 pub fn show(owner: HWND, device: &DeviceStatus, settings_key: &str, preview: &Preview<'_>) -> bool {
     let prefs = settings::battery_alerts(settings_key, &device.key);
-    let product = device.vibration_product();
-    let template = template(device, prefs, product);
+    show_dialog(owner, &device.name, prefs, device.vibration_product(), preview, &|prefs| {
+        settings::set_battery_alerts(settings_key, &device.key, prefs)
+    })
+}
+
+/// Edits the Windows notification settings without a device or vibration controls.
+pub fn edit_notifications(owner: HWND, name: &str, prefs: Preferences, save: &SavePreferences<'_>) -> bool {
+    show_dialog(owner, name, prefs, None, &|_| Err(PlaybackError::Unmatched), save)
+}
+
+fn show_dialog(
+    owner: HWND,
+    name: &str,
+    prefs: Preferences,
+    product: Option<Product>,
+    preview: &Preview<'_>,
+    save: &SavePreferences<'_>,
+) -> bool {
+    let template = template(name, prefs, product);
     let state = RefCell::new(State {
-        key: &device.key,
-        settings_key,
+        save,
         prefs,
         product,
         preview,
@@ -383,7 +400,7 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     };
                     prefs.vibration = Some(Vibration { product, enabled: checked(hwnd, VIBRATE), pattern });
                 }
-                if settings::set_battery_alerts(s.settings_key, s.key, prefs) {
+                if (s.save)(prefs) {
                     let _ = EndDialog(hwnd, SAVE as isize);
                 } else {
                     s.set_feedback(hwnd, tr("Battery alert settings could not be saved."), false);
@@ -450,12 +467,12 @@ const EDIT: u16 = 0x81;
 const STATIC: u16 = 0x82;
 const SS_ENDELLIPSIS: u32 = 0x4000;
 
-fn template(device: &DeviceStatus, prefs: Preferences, product: Option<Product>) -> Vec<u32> {
+fn template(name: &str, prefs: Preferences, product: Option<Product>) -> Vec<u32> {
     let gamepad = product.is_some();
     let bottom = footer_top(gamepad);
     let style = (WS_POPUP | WS_CAPTION | WS_SYSMENU).0 | (DS_CENTER | DS_MODALFRAME | DS_SETFONT) as u32;
     let mut data = vec![style as u16, (style >> 16) as u16, 0, 0, 0, 0, 0, 260, bottom + 27, 0, 0];
-    data.extend(trf("Battery alerts for {name}", &[("name", &device.name)]).encode_utf16().chain([0, 9]));
+    data.extend(trf("Battery alerts for {name}", &[("name", name)]).encode_utf16().chain([0, 9]));
     data.extend("Segoe UI".encode_utf16().chain([0]));
     let mut count = 0;
     let mut item = |class, id, style: u32, [x, y, w, h]: [u16; 4], text: &str| {
@@ -471,7 +488,7 @@ fn template(device: &DeviceStatus, prefs: Preferences, product: Option<Product>)
     let edit = tab | (ES_NUMBER | ES_CENTER) as u32;
     let check = tab | BS_AUTOCHECKBOX as u32;
     let button = tab | BS_OWNERDRAW as u32;
-    item(STATIC, HEADING, SS_ENDELLIPSIS, [12, 8, 236, 22], &device.name);
+    item(STATIC, HEADING, SS_ENDELLIPSIS, [12, 8, 236, 22], name);
     item(BUTTON, NOTIFY, check, [22, 40, 216, 15], &tr("Windows low-battery notification"));
     item(STATIC, LABEL, 0, [22, 62, 172, 11], &tr("Notification threshold (%)"));
     item(EDIT, NOTIFY_LEVEL, edit, [199, 62, 36, 11], &prefs.notify_threshold.to_string());
@@ -517,7 +534,7 @@ mod tests {
     #[test]
     fn win32_loads_notification_and_controller_templates() {
         for product in [None, Some((0x37D7, 0x2401))] {
-            let template = template(&DeviceStatus::default(), Preferences::default(), product);
+            let template = template("Device", Preferences::default(), product);
             // The template has no WS_VISIBLE flag, so this verifies the real native controls
             // without showing a dialog or writing to the user's registry.
             unsafe {

@@ -147,20 +147,18 @@ pub fn premul(c: COLORREF, a: u32) -> u32 {
     a << 24 | (r as u32 * a / 255) << 16 | (g as u32 * a / 255) << 8 | (b as u32 * a / 255)
 }
 
-/// Columns left out at each end of row `y` of a rounded rectangle of height `h` and radius `r`.
-pub fn corner_inset(y: i32, h: i32, r: i32) -> i32 {
-    let dy = if y < r {
-        r - y
-    } else if y >= h - r {
-        y - (h - r - 1)
-    } else {
-        0
-    };
-    if dy == 0 {
-        return 0;
+/// Pixel coverage (0..=256) across a one-pixel transition at the circle's edge.
+pub fn circle_coverage(dx: f32, dy: f32, radius: f32) -> u32 {
+    let distance = (dx * dx + dy * dy).sqrt();
+    ((radius + 0.5 - distance).clamp(0.0, 1.0) * 256.0).round() as u32
+}
+
+/// Coverage at a pixel measured inward from the nearest horizontal and vertical edges.
+pub fn rounded_corner_coverage(x: i32, y: i32, radius: i32) -> u32 {
+    if x >= radius || y >= radius {
+        return 256;
     }
-    let dx = ((r * r - dy * dy).max(0) as f32).sqrt() as i32;
-    r - dx
+    circle_coverage((radius - x) as f32 - 0.5, (radius - y) as f32 - 0.5, radius as f32)
 }
 
 /// One content layer of a frame: the content, its opacity (0..1) and its blur radius in px.
@@ -191,16 +189,29 @@ pub fn compose_card(dst: &mut [u32], stride: usize, w: i32, h: i32, bg: &CardBg,
     for y in 0..h.min(bg.h) {
         let row = &mut dst[y as usize * stride..y as usize * stride + w as usize];
         row.fill(0);
-        let outer = corner_inset(y, bg.h, r);
-        let (x0, x1) = ((bg.bx + outer).max(0), (bg.bx + bg.bw - outer).min(w));
+        let (x0, x1) = (bg.bx.max(0), (bg.bx + bg.bw).min(w));
         if x0 < x1 {
             row[x0 as usize..x1 as usize].fill(border);
         }
-        if y > 0 && y < bg.h - 1 {
-            let inner = corner_inset(y - 1, bg.h - 2, r - 1);
-            let (i0, i1) = ((bg.bx + 1 + inner).max(0), (bg.bx + bg.bw - 1 - inner).min(w));
+        let edge_y = y.min(bg.h - 1 - y);
+        if edge_y > 0 {
+            let (i0, i1) = ((bg.bx + 1).max(0), (bg.bx + bg.bw - 1).min(w));
             if i0 < i1 {
                 row[i0 as usize..i1 as usize].fill(fill);
+            }
+        }
+        if edge_y < r {
+            // The border occupies the covered area outside the fill. Mix the two
+            // premultiplied colours by their coverage so the corner stays translucent.
+            for x in 0..r {
+                let outer = u64::from(rounded_corner_coverage(x, edge_y, r));
+                let inner = if x > 0 && edge_y > 0 { u64::from(rounded_corner_coverage(x - 1, edge_y - 1, r - 1)) } else { 0 };
+                let pixel = narrow(((widen(border) * (outer - inner) + widen(fill) * inner) >> 8) & LANES);
+                for column in [bg.bx + x, bg.bx + bg.bw - 1 - x] {
+                    if (0..w).contains(&column) {
+                        row[column as usize] = pixel;
+                    }
+                }
             }
         }
     }
@@ -359,6 +370,23 @@ mod tests {
         compose_card(&mut dst, 30, 30, 10, &bg, &[(content, 0.5, 4)], &mut sc);
         let mid = dst[5 * 30 + 10];
         assert!(mid >> 24 >= 250 && (mid & 0xFF) > 10 && (mid & 0xFF) < 255); // half-faded, blurred
+    }
+
+    #[test]
+    fn hover_card_border_has_antialiased_corners() {
+        let bg = CardBg { bx: 3, bw: 40, h: 24, radius: 9, bg: rgb(211, 222, 241), border: rgb(123, 144, 170) };
+        let mut pixels = vec![0; 48 * 24];
+        compose_card(&mut pixels, 48, 48, 24, &bg, &[], &mut BlurScratch::default());
+        let corner: Vec<_> = pixels.chunks_exact(48).take(9).flat_map(|row| row[3..12].iter().copied()).collect();
+        assert!(corner.iter().any(|p| (1..250).contains(&(p >> 24))));
+        let (border, fill) = (premul(bg.border, 255), premul(bg.bg, 250));
+        assert!(corner.iter().any(|&p| (251..255).contains(&(p >> 24)) && p != fill && p != border));
+        assert_eq!(pixels[3], 0);
+        assert_eq!(pixels[20], border);
+        assert_eq!(pixels[12 * 48 + 20], fill);
+        for row in pixels.chunks_exact(48) {
+            assert!(row[3..43].iter().eq(row[3..43].iter().rev()));
+        }
     }
 
     #[test]

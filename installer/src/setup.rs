@@ -43,6 +43,7 @@ pub fn parse_opts(args: impl Iterator<Item = String>) -> Opts {
             "/s" | "--silent" => o.silent = true,
             "/autostart=yes" | "--autostart" => o.autostart = Some(true),
             "/autostart=no" | "--no-autostart" => o.autostart = Some(false),
+            "/autostart=keep" => o.autostart = None,
             "/desktop=yes" => o.desktop = Some(true),
             "/desktop=no" => o.desktop = Some(false),
             "/nolaunch" | "--no-launch" => o.launch = false,
@@ -80,7 +81,7 @@ pub fn read_state(ed: &Edition) -> State {
     // The program file's own version resource is the truth (the registry can be stale, e.g. after
     // a file was replaced by hand); the version saved at install time is the fallback.
     let version = installed.then(|| inst::file_version(&exe).or_else(|| key.as_ref().and_then(|k| k.get("Version")))).flatten();
-    let autostart = ed.run_value.is_some_and(|v| inst::open(HKCU, inst::RUN_KEY, false).and_then(|k| k.get(v)).is_some());
+    let autostart = ed.run_value.is_some_and(|name| inst::autostart_enabled(name, &exe));
     let running = installed && !inst::processes_running(&exe).is_empty();
     let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
     let original = [
@@ -125,6 +126,7 @@ pub struct Choices {
     pub desktop: bool,
     pub start_menu: bool,
     pub autostart: bool,
+    pub keep_autostart: bool,
     pub launch: bool,
     pub notify: bool,
 }
@@ -136,6 +138,7 @@ pub fn default_choices(st: &State, o: &Opts) -> Choices {
         desktop: o.desktop.unwrap_or(if st.installed { st.desktop } else { true }),
         start_menu: true,
         autostart: o.autostart.unwrap_or(if st.installed { st.autostart } else { true }),
+        keep_autostart: st.installed && o.autostart.is_none(),
         launch: o.launch,
         notify: o.notify,
     }
@@ -343,7 +346,9 @@ pub fn install(ed: &Edition, payload: &[u8], log: &Log, st: &State, c: &Choices,
     shortcut(log, &ed.desktop_shortcut(), &exe, c.desktop, ed.description, &mut created);
 
     progress(0.93, &tr("Setting up autostart"));
-    set_autostart(ed, log, &exe, c.autostart, &mut created);
+    if !c.keep_autostart {
+        set_autostart(ed, log, &exe, c.autostart, &mut created);
+    }
 
     // A new installation (not an update): the program says once that it is free.
     if !st.installed
@@ -365,41 +370,73 @@ pub fn install(ed: &Edition, payload: &[u8], log: &Log, st: &State, c: &Choices,
     Ok(created)
 }
 
-/// Installs another release from GitHub (an older or a newer one): its setup is downloaded and
-/// verified like an update (SHA256SUMS.txt, signature when this build has a key) and run silently
-/// with the current choices. Its own setup then writes the program, the Settings > Apps entry
-/// (same key, so no duplicate) and the shortcuts; settings and history are kept.
-pub fn install_release(log: &Log, r: &batteryhub::update::Release, c: &Choices, progress: Progress) -> Result<(), String> {
+#[derive(Debug, PartialEq)]
+pub enum ReleaseInstall {
+    Finished,
+    HandedOff,
+}
+
+/// The installed picker occupies the very file the child will update. Hand its window over to
+/// the chosen setup; even older releases accept /install and show progress and errors themselves.
+fn run_release_setup(installed_setup: &Path, mut cmd: std::process::Command, unlock: impl FnOnce()) -> Result<ReleaseInstall, String> {
+    use std::os::windows::process::CommandExt;
+    let current = std::env::current_exe().map_err(|e| e.to_string())?;
+    let handoff = same_file(&current, installed_setup);
+    if !handoff {
+        cmd.arg("/S");
+    }
+    let mut child = cmd.creation_flags(0x0800_0000).spawn().map_err(|e| format!("Could not start the setup: {e}"))?;
+    unlock();
+    if handoff {
+        return Ok(ReleaseInstall::HandedOff);
+    }
+    let status = child.wait().map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err(format!("The setup reported an error (exit code {:?}).", status.code()));
+    }
+    Ok(ReleaseInstall::Finished)
+}
+
+fn release_args(c: &Choices) -> Vec<String> {
+    let yes = |b: bool| if b { "yes" } else { "no" };
+    let mut args = vec!["/install".to_string(), format!("/autostart={}", yes(c.autostart)), format!("/desktop={}", yes(c.desktop)), "/nonotify".into()];
+    if c.keep_autostart {
+        // Older installers use the effective yes/no above; current installers leave both
+        // the Run value and Task Manager's approval untouched.
+        args.push("/autostart=keep".into());
+    }
+    if !c.launch {
+        args.push("/nolaunch".into());
+    }
+    args
+}
+
+/// Downloads and verifies the chosen release. A standalone picker waits for a silent install
+/// and removes the download. The installed picker hands control to the selected setup, which
+/// displays its own result and runs from TEMP like an ordinary in-app update.
+pub fn install_release(log: &Log, r: &batteryhub::update::Release, c: &Choices, installed_setup: &Path, progress: Progress) -> Result<ReleaseInstall, String> {
     log.step(format!("Installing v{} from GitHub", r.version));
     progress(0.05, &trf("Downloading {version}", &[("version", &format!("v{}", r.version))]));
     let setup = batteryhub::update::download(r)?;
     log.ok(format!("Downloaded and verified {}", setup.path().display()));
     progress(0.45, &trf("Running the setup of {version}", &[("version", &format!("v{}", r.version))]));
-    let yes = |b: bool| if b { "yes" } else { "no" };
-    let mut args =
-        vec!["/install".to_string(), "/S".into(), format!("/autostart={}", yes(c.autostart)), format!("/desktop={}", yes(c.desktop)), "/nonotify".into()];
-    if !c.launch {
-        args.push("/nolaunch".into());
-    }
+    let args = release_args(c);
     log.info(format!("{} {}", setup.path().display(), args.join(" ")));
     let path = setup.path().to_path_buf();
-    let mut child = {
-        use std::os::windows::process::CommandExt;
-        // The file stays locked against changes until the process has started.
-        let child = std::process::Command::new(&path).args(&args).creation_flags(0x0800_0000).spawn().map_err(|e| format!("Could not start the setup: {e}"))?;
-        drop(setup);
-        child
-    };
-    let status = child.wait().map_err(|e| e.to_string())?;
+    let mut cmd = std::process::Command::new(&path);
+    cmd.args(&args);
+    let result = run_release_setup(installed_setup, cmd, || drop(setup));
+    if matches!(result, Ok(ReleaseInstall::HandedOff)) {
+        return result;
+    }
     let _ = std::fs::remove_file(&path);
     if let Some(dir) = path.parent() {
         let _ = std::fs::remove_dir(dir);
     }
-    if !status.success() {
-        return Err(format!("The setup of v{} reported an error (exit code {:?}).", r.version, status.code()));
+    if result.is_ok() {
+        progress(1.0, &tr("Done"));
     }
-    progress(1.0, &tr("Done"));
-    Ok(())
+    result
 }
 
 // ---- uninstall ---------------------------------------------------------------------------------
@@ -565,19 +602,22 @@ pub fn uninstall(ed: &Edition, log: &Log, st: &State, purge: bool, progress: Pro
 
     progress(0.75, &if purge { tr("Removing settings and battery history") } else { tr("Keeping your settings and battery history") });
     if purge {
-        if inst::open(HKCU, ed.settings_key, false).is_some() && inst::delete_tree(HKCU, ed.settings_key) {
-            log.ok(format!("Deleted HKCU\\{}", ed.settings_key));
-            removed.push(format!("registry  HKCU\\{}", ed.settings_key));
+        match inst::delete_tree_if_present(HKCU, ed.settings_key) {
+            Ok(true) => {
+                log.ok(format!("Deleted HKCU\\{}", ed.settings_key));
+                removed.push(format!("registry  HKCU\\{}", ed.settings_key));
+            }
+            Ok(false) => {}
+            Err(e) => errors.push(format!("Could not delete HKCU\\{}: {e}", ed.settings_key)),
         }
         let data = batteryhub::util::data_dir(ed.short);
-        if data.exists() {
-            match std::fs::remove_dir_all(&data) {
-                Ok(()) => {
-                    log.ok(format!("Deleted {}", data.display()));
-                    removed.push(format!("data      {}", data.display()));
-                }
-                Err(e) => errors.push(format!("Could not delete {}: {e}", data.display())),
+        match std::fs::remove_dir_all(&data) {
+            Ok(()) => {
+                log.ok(format!("Deleted {}", data.display()));
+                removed.push(format!("data      {}", data.display()));
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => errors.push(format!("Could not delete {}: {e}", data.display())),
         }
         if let Some(parent) = data.parent() {
             remove_dir_if_empty(log, parent, &mut removed);
@@ -613,7 +653,7 @@ pub fn run_silent(ed: &Edition, payload: &[u8], o: &Opts) -> i32 {
     let c = default_choices(&st, o);
     let none = |_: f32, _: &str| {};
     let r = match o.action {
-        Some(Action::Uninstall) if !st.installed => Ok(Vec::new()),
+        Some(Action::Uninstall) if !st.installed && !o.purge => Ok(Vec::new()),
         Some(Action::Uninstall) => uninstall(ed, &log, &st, o.purge, &none),
         Some(Action::Update) if !st.installed => Err("Nothing to update: not installed.".into()),
         _ => install(ed, payload, &log, &st, &c, &none),
@@ -635,6 +675,131 @@ pub fn run_silent(ed: &Edition, payload: &[u8], o: &Opts) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Redirect known test data and the setup's fixed log path before any worker starts.
+    fn in_test_profile(name: &str) -> bool {
+        const PROFILE: &str = "BATTERYHUB_SETUP_TEST_PROFILE";
+        if std::env::var(PROFILE).as_deref() == Ok(name) {
+            return true;
+        }
+        let dir = std::env::temp_dir().join(format!("BatteryHub-{name}-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("setup::tests::{name}")])
+            .env(PROFILE, name)
+            .env("TEMP", &dir)
+            .env("TMP", &dir)
+            .env("LOCALAPPDATA", &dir)
+            .status()
+            .unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(status.success());
+        false
+    }
+
+    #[test]
+    fn installed_picker_releases_its_executable_for_the_selected_setup() {
+        const TEST: &str = "setup::tests::installed_picker_releases_its_executable_for_the_selected_setup";
+        const ROLE: &str = "BATTERYHUB_PICKER_TEST_ROLE";
+        let ed = Edition {
+            name: "BatteryHub Picker Test",
+            short: "PickerTest",
+            exe: "picker-test-app.exe",
+            settings_key: r"Software\BatteryHubPickerTest",
+            window_class: "BatteryHub.PickerTest.Main",
+            run_value: None,
+            description: "version picker regression test",
+        };
+        let dir = match std::env::var_os(ROLE) {
+            Some(role) => {
+                let dir = std::env::current_dir().unwrap();
+                let installed = dir.join(SETUP_COPY);
+                if role == "picker" {
+                    let mut cmd = std::process::Command::new(dir.join("release.exe"));
+                    cmd.args(["--exact", TEST]).env(ROLE, "release");
+                    assert_eq!(run_release_setup(&installed, cmd, || {}).unwrap(), ReleaseInstall::HandedOff);
+                } else {
+                    assert!(!std::env::args().any(|a| a == "/S"));
+                    let st = read_state(&ed);
+                    let c = Choices { start_menu: false, desktop: false, autostart: false, keep_autostart: true, launch: false, notify: false };
+                    install(&ed, b"new program", &Log::new(TEST, None), &st, &c, &|_, _| {}).unwrap();
+                    std::fs::write(dir.join("finished"), []).unwrap();
+                }
+                return;
+            }
+            None => std::env::temp_dir().join(format!("BatteryHub-Picker-Test-{}", std::process::id())),
+        };
+        std::fs::create_dir(&dir).unwrap();
+        let setup = dir.join(SETUP_COPY);
+        let release = dir.join("release.exe");
+        let me = std::env::current_exe().unwrap();
+        std::fs::copy(&me, &setup).unwrap();
+        std::fs::copy(&me, &release).unwrap();
+        use std::io::Write;
+        std::fs::OpenOptions::new().append(true).open(&release).unwrap().write_all(b"selected release").unwrap();
+        std::fs::write(dir.join(ed.exe), b"old program").unwrap();
+        inst::create(HKCU, ed.settings_key).unwrap().set_string("InstallLocation", dir.to_str().unwrap());
+        let status = std::process::Command::new(&setup)
+            .args(["--exact", TEST])
+            .env(ROLE, "picker")
+            .env("TEMP", &dir)
+            .env("TMP", &dir)
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while status.success() && !dir.join("finished").exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let finished = dir.join("finished").exists();
+        let program = std::fs::read(dir.join(ed.exe)).unwrap();
+        let replaced = std::fs::read(&setup).unwrap() == std::fs::read(&release).unwrap();
+        let registered = inst::open(HKCU, &apps_key(&ed), false).and_then(|k| k.get("DisplayVersion"));
+        inst::delete_tree(HKCU, &apps_key(&ed));
+        inst::delete_tree(HKCU, ed.settings_key);
+        // The child's test harness exits just after publishing the completion marker.
+        for _ in 0..100 {
+            if std::fs::remove_dir_all(&dir).is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(status.success() && finished);
+        assert_eq!(program, b"new program");
+        assert!(replaced);
+        assert_eq!(registered.as_deref(), Some(inst::VERSION));
+    }
+
+    #[test]
+    fn silent_purge_removes_retained_data_without_an_installed_exe() {
+        if !in_test_profile("silent_purge_removes_retained_data_without_an_installed_exe") {
+            return;
+        }
+        let ed = Edition {
+            name: "BatteryHub Purge Test",
+            short: "SilentPurgeTest",
+            exe: "purge-test-app.exe",
+            settings_key: r"Software\BatteryHubPurgeTest",
+            window_class: "BatteryHub.PurgeTest.Main",
+            run_value: None,
+            description: "silent purge regression test",
+        };
+        let data = batteryhub::util::data_dir(ed.short);
+        let o = parse_opts(["/uninstall", "/S", "/purge"].into_iter().map(String::from));
+        inst::create(HKCU, ed.settings_key).unwrap().set_dword("SavedOption", 1);
+        inst::create(HKCU, &apps_key(&ed)).unwrap().set_string("DisplayName", ed.name);
+        batteryhub::history::write_atomic(&data.join("History.bin"), b"BHH2").unwrap();
+        assert!(!read_state(&ed).installed);
+        use std::os::windows::fs::OpenOptionsExt;
+        let locked = std::fs::OpenOptions::new().read(true).share_mode(1).open(data.join("History.bin")).unwrap();
+        assert_eq!(run_silent(&ed, &[], &o), 1);
+        drop(locked);
+        assert_eq!(run_silent(&ed, &[], &o), 0);
+        assert!(!data.exists());
+        assert!(inst::open(HKCU, ed.settings_key, false).is_none());
+        assert!(inst::open(HKCU, &apps_key(&ed), false).is_none());
+        assert_eq!(run_silent(&ed, &[], &o), 0);
+    }
 
     #[test]
     fn autostart_matching_is_strict() {
@@ -717,6 +882,9 @@ mod tests {
     /// data, install again, uninstall with purge.
     #[test]
     fn install_update_uninstall_cycle() {
+        if !in_test_profile("install_update_uninstall_cycle") {
+            return;
+        }
         let ed = Edition {
             name: "BatteryHub Setup Test",
             short: "SetupTest",
@@ -728,7 +896,7 @@ mod tests {
         };
         let log = Log::new("test", None);
         let none = |_: f32, _: &str| {};
-        let c = Choices { desktop: false, start_menu: false, autostart: true, launch: false, notify: false };
+        let c = Choices { desktop: false, start_menu: false, autostart: true, keep_autostart: false, launch: false, notify: false };
         let payload_a = b"MZ first build".repeat(1000);
         let st = read_state(&ed);
         assert_eq!(plan(&st), Plan::Install);
@@ -749,7 +917,23 @@ mod tests {
         batteryhub::history::write_atomic(&data.join("History.bin"), b"BHH2").unwrap();
         // Reinstall with a new build: replaced in place, still one Settings > Apps entry.
         let payload_b = b"MZ second build".repeat(1000);
-        install(&ed, &payload_b, &log, &st, &c, &none).unwrap();
+        let approval = [3, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
+        let run_name = ed.run_value.unwrap();
+        assert!(batteryhub::util::reg_set_binary(inst::STARTUP_APPROVED_KEY, run_name, &approval));
+        let st = read_state(&ed);
+        assert!(!st.autostart);
+        let update = default_choices(&st, &parse_opts(["/update", "/S", "/nolaunch"].into_iter().map(String::from)));
+        let args = release_args(&update);
+        assert!(args.contains(&String::from("/autostart=no"))); // Older versions read this switch.
+        assert!(parse_opts(args.into_iter()).autostart.is_none());
+        install(&ed, &payload_b, &log, &st, &Choices { start_menu: false, ..update }, &none).unwrap();
+        assert!(inst::open(HKCU, inst::RUN_KEY, false).unwrap().get(run_name).is_some());
+        assert_eq!(batteryhub::util::reg_get_binary(inst::STARTUP_APPROVED_KEY, run_name).as_deref(), Some(approval.as_slice()));
+        let enable = default_choices(&st, &parse_opts(["/update", "/S", "/autostart=yes", "/nolaunch"].into_iter().map(String::from)));
+        assert_eq!(parse_opts(release_args(&enable).into_iter()).autostart, Some(true));
+        install(&ed, &payload_b, &log, &st, &Choices { start_menu: false, ..enable }, &none).unwrap();
+        assert!(read_state(&ed).autostart);
+        assert!(batteryhub::util::reg_get_binary(inst::STARTUP_APPROVED_KEY, run_name).is_none());
         assert_eq!(std::fs::read(&st.exe).unwrap(), payload_b);
         let entries = inst::open(HKCU, r"Software\Microsoft\Windows\CurrentVersion\Uninstall", false)
             .map(|k| {

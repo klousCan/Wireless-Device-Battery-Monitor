@@ -133,7 +133,9 @@ fn query(c: &HidColl, fields: &[u16]) -> Option<Status> {
         let parse = if product(c) == AX5_NAME { decode_ax5 } else { decode_a5_ultra };
         return query_report(&d, 0x11, len, parse);
     }
-    REPORTS.iter().find_map(|&report| query_report(&d, report, len, |r| decode_fields(r, fields)))
+    // The first A5 Ultra shares 3837:100C with the V2 but answers as on 0BDA:4762 (#1135).
+    let first_gen = (c.vid, c.pid) == (VID_REALTEK, 0x100C) && product(c) == A5_ULTRA_NAMES[0];
+    REPORTS.iter().find_map(|&report| query_report(&d, report, len, |r| decode_fields(r, fields).or_else(|| decode_a5_ultra(r).filter(|_| first_gen))))
 }
 
 fn query_report(d: &HidDev, report: u8, len: usize, parse: impl Fn(&[u8]) -> Option<Status>) -> Option<Status> {
@@ -283,6 +285,10 @@ mod tests {
         let good = [0x01, 0x00, 0x62, 0x47, 0, 0, 0, 0, 0x09, 44, 0];
         assert_eq!(decode_a5_ultra(&short(&good)), Some(Status::Reading(44, false, false)));
         assert_eq!(decode_a5_ultra(&reply(&good)), None); // the long report is not its own
+        // #1135: the first A5 Ultra on 3837:100C.
+        let first_gen = [0x11, 0xF9, 0x25, 0xF4, 0x9D, 0xB8, 0xFF, 0xFD, 0xF5, 0xFC, 0xF6, 0xAA, 0xFF, 0xA6, 0xFF];
+        assert_eq!(decode_a5_ultra(&first_gen), Some(Status::Reading(85, false, false)));
+        assert_eq!(decode_fields(&first_gen, &REALTEK_FIELDS), None);
         assert_eq!(decode_a5_ultra(&short(&[0x01, 0x00, 0x00, 0x10, 0, 0, 0, 0, 0x09, 44, 0])), None); // another pid
         assert_eq!(decode_a5_ultra(&short(&[0x01, 0x00, 0x62, 0x47, 0, 0, 0, 0, 0x09, 0, 0])), Some(Status::Asleep));
         // The AX5 Pro Max: same frame, id fields not checked.

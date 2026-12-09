@@ -43,8 +43,9 @@ fn to_json(list: &[DeviceStatus]) -> String {
         .iter()
         .map(|s| {
             let detail = if s.detail.is_empty() { s.buds.and_then(|b| b.levels()).unwrap_or_default() } else { s.detail.clone() };
+            let measured_at = s.measured_at.map(|at| at.to_string());
             format!(
-                "{{\"key\":\"{}\",\"name\":\"{}\",\"via\":\"{}\",\"kind\":\"{}\",\"percent\":{},\"level\":\"{}\",\"detail\":\"{}\",\"charging\":{},\"full\":{},\"asleep\":{},\"connected\":{},\"millivolts\":{},\"graceSec\":{}}}",
+                "{{\"key\":\"{}\",\"name\":\"{}\",\"via\":\"{}\",\"kind\":\"{}\",\"percent\":{},\"level\":\"{}\",\"detail\":\"{}\",\"charging\":{},\"full\":{},\"asleep\":{},\"connected\":{},\"millivolts\":{},\"graceSec\":{},\"measuredAt\":{}}}",
                 escape(&s.key),
                 escape(&s.name),
                 escape(&s.via),
@@ -57,7 +58,8 @@ fn to_json(list: &[DeviceStatus]) -> String {
                 s.asleep,
                 s.connected,
                 s.millivolts,
-                s.grace_sec
+                s.grace_sec,
+                measured_at.as_deref().unwrap_or("null")
             )
         })
         .collect();
@@ -90,5 +92,13 @@ mod tests {
         assert!(j.starts_with("[{\"key\":\"k\",\"name\":\"AULA X5 Ultra\",\"via\":\"\",\"kind\":\"mouse\",\"percent\":77,"));
         assert!(j.ends_with("}]\n"));
         assert_eq!(to_json(&[]), "[]\n");
+    }
+
+    #[test]
+    fn measurement_time_is_numeric_or_null() {
+        let cached = DeviceStatus { percent: 77, asleep: true, measured_at: Some(1_700_000_000), ..Default::default() };
+        let untimed = DeviceStatus { percent: 77, ..Default::default() };
+        assert!(to_json(&[cached]).contains("\"measuredAt\":1700000000}"));
+        assert!(to_json(&[untimed]).contains("\"measuredAt\":null}"));
     }
 }

@@ -50,8 +50,11 @@ const TASK: &str = "BatteryHub CPU temperature";
 /// Left in the folder when BatteryHub was the one to install PawnIO.
 const OUR_DRIVER: &str = "pawnio-installed-by-batteryhub";
 /// Left in the folder by a setup of this generation of the helper (1 started with Windows and
-/// could not be started by the widget).
-const GENERATION: &str = "helper-2";
+/// could not be started by the widget; 2 neither, once the run begun by its setup had ended).
+const GENERATION: &str = "helper-3";
+/// Who may do what with the task: signed-in users may read and run it, only SYSTEM and
+/// administrators may change it.
+const TASK_ACCESS: &str = "D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;IU)";
 /// The file description of BatteryHub (see build.rs) and the one its helper copy gets, which is
 /// what Task Manager calls the process. Not longer than the first.
 const APP_NAME: &str = "BatteryHub - battery levels of wireless devices";
@@ -132,6 +135,17 @@ fn winget(verb: &str, extra: &[&str]) -> bool {
     run(&exe, &args)
 }
 
+/// A security descriptor in the task's XML did not let users in (access denied after setup), so it
+/// is set on the registered task through Task Scheduler's COM object.
+fn allow_script() -> String {
+    format!("$ErrorActionPreference='Stop';$s=New-Object -ComObject Schedule.Service;$s.Connect();$s.GetFolder('\\').GetTask('{TASK}').SetSecurityDescriptor('{TASK_ACCESS}',0)")
+}
+
+fn allow_users_to_start() -> bool {
+    let powershell = crate::install::known_folder(&FOLDERID_System).join(r"WindowsPowerShell\v1.0\powershell.exe");
+    run(&powershell, &["-NoProfile", "-NonInteractive", "-Command", &allow_script()])
+}
+
 /// The widget's side, called with every read of the sensors: says whether the temperature is shown
 /// and, if the helper is allowed but has no fresh reading, starts its task (every 15 s at most).
 pub fn want(on: bool, reading: bool) {
@@ -160,14 +174,12 @@ fn wanted() -> bool {
 }
 
 /// The task as Task Scheduler's XML: run on demand, as SYSTEM, with none of the default limits
-/// (three days, not on battery). Signed-in users may read and run it; only SYSTEM and
-/// administrators may change it.
+/// (three days, not on battery).
 fn task_xml(exe: &str) -> String {
     let exe = exe.replace('&', "&amp;").replace('<', "&lt;");
     format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo><SecurityDescriptor>D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;IU)</SecurityDescriptor></RegistrationInfo>
   <Principals><Principal id="Author"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
   <Settings>
     <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
@@ -214,7 +226,7 @@ pub fn setup() -> i32 {
     }
     let created = schtasks(&["/Create", "/TN", TASK, "/XML", &xml.to_string_lossy(), "/F"]);
     let _ = std::fs::remove_file(&xml);
-    if created && std::fs::write(dir.join(GENERATION), b"").is_ok() && schtasks(&["/Run", "/TN", TASK]) { 0 } else { 3 }
+    if created && allow_users_to_start() && std::fs::write(dir.join(GENERATION), b"").is_ok() && schtasks(&["/Run", "/TN", TASK]) { 0 } else { 3 }
 }
 
 /// `--cpu-temp-remove`, run elevated: the task, PawnIO if it was ours, and the folder.
@@ -388,6 +400,8 @@ mod tests {
     #[test]
     fn the_task_runs_the_copy_as_system_without_limits() {
         let xml = task_xml(r"C:\Program Files\A & B\x.exe");
-        assert!(!xml.contains("Trigger") && xml.contains("GRGX;;;IU") && xml.contains("S-1-5-18") && xml.contains("PT0S") && xml.contains("A &amp; B") && xml.contains(HELPER_ARG));
+        assert!(!xml.contains("Trigger") && xml.contains("S-1-5-18") && xml.contains("PT0S") && xml.contains("A &amp; B") && xml.contains(HELPER_ARG));
+        let script = allow_script();
+        assert!(script.contains(r"GetFolder('\')") && script.contains(TASK) && script.contains("(A;;FRFX;;;IU)"));
     }
 }

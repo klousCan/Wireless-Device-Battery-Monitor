@@ -7,7 +7,10 @@
 //!   asked    00 00 protocol info, 10 00 battery, 10 01 earbuds, 10 0A their case
 //!   replies  11 00 level charging | 11 01 left charging right charging | 11 0A level charging
 //!   newer    22 00 battery, answered 23 00 level charging (WH-1000XM5 on the second service,
-//!            checked on hardware by GooDAnDReaDY, PR #868)
+//!            checked on hardware by GooDAnDReaDY, PR #868); earbuds (WF-1000XM5) 22 01 / 22 09
+//!            earbuds -> 23 01|09 left charging right charging, 22 02 / 22 0A case -> 23 02|0A
+//!            level charging (SonyHeadphonesClient, MIT, libmdr ProtocolV2T1 PowerInquiredType,
+//!            HeadphonesV2.cpp); charging 1 = charging, 3 = charged
 //!
 //! As the original C++ BatteryHub reads them (GPL-3.0, src/drivers/sony_headphones.cpp, after
 //! Gadgetbridge). Not tried on hardware here.
@@ -21,6 +24,8 @@ const COMMAND: u8 = 0x0C;
 const SINGLE: u8 = 0x00;
 const DUAL: u8 = 0x01;
 const CASE: u8 = 0x0A;
+/// The second protocol's earbuds and case types, plain and "with threshold".
+const V2_BUDS: [(u8, u8); 2] = [(0x01, 0x02), (0x09, 0x0A)];
 
 pub(super) const MODEL: Model = Model { matches, read, kind: DeviceKind::Headset, every: super::bt_link::SESSION_EVERY, keep: 660 };
 
@@ -118,21 +123,42 @@ fn single(p: &[u8]) -> Option<Reading> {
 
 /// Level 0 = that earbud is not connected.
 fn dual(p: &[u8]) -> Option<Buds> {
-    let &[0x11, DUAL, left, left_chg, right, right_chg, ..] = p else { return None };
+    let &[0x11 | 0x23, DUAL | 0x09, left, left_chg, right, right_chg, ..] = p else { return None };
     let bud = |b: u8| level(b).filter(|&l| l > 0).unwrap_or(-1);
     Some(Buds { left: bud(left), right: bud(right), left_charging: left_chg == 1, right_charging: right_chg == 1, case: None })
 }
 
 fn case(p: &[u8]) -> Option<(i32, bool)> {
-    let &[0x11, CASE, percent, charging, ..] = p else { return None };
+    let &[0x11 | 0x23, 0x02 | CASE, percent, charging, ..] = p else { return None };
     Some((level(percent).filter(|&l| l > 0)?, charging == 1))
 }
 
-fn session(socket: &Socket, newer: bool) -> Option<Reading> {
-    let mut s = Session { socket, end: Deadline::in_ms(4000), seq: 0, buf: Vec::new() };
+/// Sony's earbuds are WF-xxxx or LinkBuds; headbands (WH-, WI-, MDR-) answer the earbuds query too,
+/// with one side missing, so they are asked for their single level first (#1160).
+fn earbuds_by_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.contains("wf-") || name.contains("wf1000") || name.contains("linkbuds") || name.contains("buds")
+}
+
+fn session(socket: &Socket, newer: bool, buds_first: bool) -> Option<Reading> {
+    let mut s = Session { socket, end: Deadline::in_ms(if newer { 7000 } else { 4000 }), seq: 0, buf: Vec::new() };
     s.ask(&[0x00, 0x00], &[0x01], 1200); // some answer nothing until asked this
-    if newer && let Some(r) = s.ask(&[0x22, SINGLE], &[0x23, SINGLE], 1200).and_then(|p| single(&p)) {
-        return Some(r);
+    if newer {
+        // Earbuds are asked for their sides first: they also answer the single query, with one
+        // level for both. A headband is asked the single query first, as it answers the earbuds one
+        // with a missing side.
+        if !buds_first && let Some(r) = s.ask(&[0x22, SINGLE], &[0x23, SINGLE], 1200).and_then(|p| single(&p)) {
+            return Some(r);
+        }
+        for (buds, cradle) in V2_BUDS {
+            if let Some(mut b) = s.ask(&[0x22, buds], &[0x23, buds], 1200).and_then(|p| dual(&p)) {
+                b.case = s.ask(&[0x22, cradle], &[0x23, cradle], 800).and_then(|p| case(&p));
+                return Reading::earbuds(b);
+            }
+        }
+        if buds_first && let Some(r) = s.ask(&[0x22, SINGLE], &[0x23, SINGLE], 1200).and_then(|p| single(&p)) {
+            return Some(r);
+        }
     }
     if let Some(r) = s.ask(&[0x10, SINGLE], &[0x11, SINGLE], 1200).and_then(|p| single(&p)) {
         return Some(r);
@@ -143,7 +169,7 @@ fn session(socket: &Socket, newer: bool) -> Option<Reading> {
 }
 
 fn read(d: &Device) -> Option<Reading> {
-    SERVICES.iter().find_map(|&service| session(&Socket::connect(d.addr, service)?, service == SERVICES[1]))
+    SERVICES.iter().find_map(|&service| session(&Socket::connect(d.addr, service)?, service == SERVICES[1], earbuds_by_name(&d.name)))
 }
 
 #[cfg(test)]
@@ -169,10 +195,27 @@ mod tests {
     }
 
     #[test]
+    fn headbands_are_not_earbuds() {
+        for name in ["WF-1000XM5", "LinkBuds S", "WF-C700N"] {
+            assert!(earbuds_by_name(name), "{name}");
+        }
+        for name in ["WH-1000XM5", "WI-C100", "MDR-XB950", "Sony XB"] {
+            assert!(!earbuds_by_name(name), "{name}");
+        }
+    }
+
+    #[test]
     fn battery_replies() {
         let b = dual(&[0x11, 0x01, 80, 0, 0, 0]).unwrap();
         assert_eq!((b.left, b.right), (80, -1));
         assert_eq!(case(&[0x11, 0x0A, 55, 1]), Some((55, true)));
+        // Second protocol (WF-1000XM5): earbuds and case, plain and with threshold.
+        let b = dual(&[0x23, 0x01, 70, 0, 65, 1]).unwrap();
+        assert_eq!((b.left, b.right, b.right_charging), (70, 65, true));
+        assert_eq!(dual(&[0x23, 0x09, 40, 0, 0, 0, 0x14]).map(|b| (b.left, b.right)), Some((40, -1)));
+        assert_eq!(case(&[0x23, 0x02, 90, 0]), Some((90, false)));
+        assert_eq!(case(&[0x23, 0x0A, 30, 1, 0x14]), Some((30, true)));
+        assert!(dual(&[0x23, 0x00, 70, 0, 65, 0]).is_none());
         assert!(single(&[0x11, 0x01, 80, 0]).is_none());
         assert!(single(&[0x11, 0x00, 101, 0]).is_none());
         // A WH-1000XM5's reply as captured in PR #868: 15 %.

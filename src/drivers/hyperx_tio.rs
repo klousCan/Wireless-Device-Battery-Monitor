@@ -4,8 +4,9 @@
 //!
 //! Protocol as implemented by HyperBatteryMonitor (MIT, github.com/davidsantanaalves/
 //! HyperBatteryMonitor, Devices/UniversalAdditionalWirelessDevice.cs) and described by opengear
-//! (docs/protocols/hyperx_ngenuity.md); requests go out on the FF90 collection and the replies come
-//! back on FFA0, as measured on a Cloud III S by the reporter of issue #1036:
+//! (docs/protocols/hyperx_ngenuity.md); requests go out on the FF90 collection. The reporter of issue
+//! #1036 measured on a Cloud III S that the table comes back on FF90 and the level on FFA0; both are
+//! listened to for either:
 //!
 //!   request  70 02              reply  71 02 .. | three records of 8 bytes from byte 3: +1 state
 //!                                      (1 connected), +2 vid LE, +4 the headset's own pid LE
@@ -47,12 +48,13 @@ pub fn battery(r: &[u8], slot: u8) -> Option<(i32, bool)> {
 
 fn ask<T>(out: &HidDev, input: &HidDev, request: [u8; 2], parse: impl Fn(&[u8]) -> Option<T>) -> Option<T> {
     input.flush();
+    out.flush();
     if !out.write(&request) {
         return None;
     }
     let end = Deadline::in_ms(WAIT_MS);
     while !end.passed() {
-        if let Some(found) = input.read(end.left_ms()).and_then(|r| parse(&r)) {
+        if let Some(found) = [input, out].into_iter().find_map(|d| d.read(20).and_then(|r| parse(&r))) {
             return Some(found);
         }
     }
