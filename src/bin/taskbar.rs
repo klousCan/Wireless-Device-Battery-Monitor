@@ -76,7 +76,7 @@ const WM_FOREGROUND: u32 = WM_APP + 20;
 const WM_HISTORY_SAVED: u32 = WM_APP + 9;
 /// A background DPI write (switch a stage, or change its value) finished.
 const WM_DPI_DONE: u32 = WM_APP + 33;
-const WM_CODEX_QUOTA: u32 = WM_APP + 34;
+const WM_CODEX_QUOTA: u32 = WM_APP + 37;
 const WM_CODEX_USAGE: u32 = WM_APP + 36;
 /// A background listener received the first reading or a level/charging change.
 const WM_RAPOO_PUSH: u32 = WM_APP + 35;
@@ -2757,7 +2757,7 @@ impl App {
             let mut target = self.bar_target(bar);
             target.shift_y = self.layout_of(strip).offset_y as f32;
             let look = self.look_for_bar(bar);
-            self.with_look(&look, |a| a.render(&mut view, &items, target, strip));
+            self.with_look(&look, |a| a.render(&mut view, items.to_vec(), target, strip));
             let resized = before != view.size;
             self.views.insert(key, view);
             if resized {
@@ -10966,7 +10966,7 @@ fn codex_menu_action(main: HWND, strip: HWND, id: usize) {
             return;
         }
         ID_CODEX_CUSTOM_ICON => {
-            let Some(path) = (unsafe { choose_icon(main) }) else { return };
+            let Some(path) = (unsafe { choose_icon(main, &tr("Custom icon...")) }) else { return };
             batteryhub::custom_icon::forget(&path);
             if batteryhub::custom_icon::load(&path, 64).is_none() {
                 message(main, &tr("The file could not be read as an image."), MB_ICONWARNING);
